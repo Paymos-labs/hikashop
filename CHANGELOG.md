@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [1.1.4] - 2026-11-29
+
+- chore: bundle Paymos PHP SDK v1.13.1
+- chore: rebuild canonical CMS package
+
 ## [1.1.3] - 2026-11-28
 
 - fix(hikashop): migrate products_json before files, re-read accepted refunds
