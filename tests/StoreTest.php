@@ -31,6 +31,7 @@ final class StoreTest extends TestCase
             'order_status' => 'created',
             'amount' => '12.34',
             'currency' => 'EUR',
+            'currency_id' => 2,
         ], $store->nativeOrder(42));
 
         $order['order_full_price'] = 12.34;
@@ -254,7 +255,315 @@ final class StoreTest extends TestCase
         self::assertSame(count($dropped[1]), substr_count($uninstall, 'DROP TABLE'));
         self::assertMatchesRegularExpression('/UNIQUE KEY .request_token. \(.installation_id., .request_token.\)/', $install);
         self::assertMatchesRegularExpression('/UNIQUE KEY .withdrawal. \(.withdrawal_id.\)/', $install);
+        self::assertMatchesRegularExpression('/`seq`\s+BIGINT UNSIGNED NOT NULL AUTO_INCREMENT/', $install);
+        self::assertMatchesRegularExpression('/UNIQUE KEY `seq` \(`seq`\)/', $install);
         self::assertMatchesRegularExpression('/`products_json`\s+LONGTEXT\s+NULL/', $install);
+
+        $manifest = (string) file_get_contents(__DIR__ . '/../paymos.xml');
+        self::assertStringContainsString('<filename>NOTICE</filename>', $manifest);
+    }
+
+    public function testOrderLockUsesFiveSecondTimeoutAndPreservesCommittedReturnWhenReleaseLockFails(): void
+    {
+        $failRelease = true;
+        [$db, $fixture] = $this->database(static fn () => true);
+        // Wrap loadResult to throw on RELEASE_LOCK while keeping GET_LOCK and IS_USED_LOCK succeeding.
+        $innerFixture = (object) [
+            'connection' => new \stdClass(),
+            'monitor' => null,
+            'owned' => true,
+            'disconnected' => false,
+            'sql' => '',
+            'queries' => [],
+        ];
+        $lockDb = $this->getMockBuilder(MysqliDriver::class)->disableOriginalConstructor()->onlyMethods([
+            'setQuery', 'getMonitor', 'setMonitor', 'getPrefix', 'getConnection', 'quote', 'quoteName',
+            'loadResult', 'execute', 'disconnect',
+        ])->getMock();
+        $lockDb->method('setQuery')->willReturnCallback(static function ($sql) use ($innerFixture, $lockDb) {
+            $innerFixture->sql = $sql;
+            return $lockDb;
+        });
+        $lockDb->method('getMonitor')->willReturnCallback(static fn () => $innerFixture->monitor);
+        $lockDb->method('setMonitor')->willReturnCallback(static function ($monitor) use ($innerFixture, $lockDb) {
+            $innerFixture->monitor = $monitor;
+            return $lockDb;
+        });
+        $lockDb->method('getConnection')->willReturnCallback(static fn () => $innerFixture->connection);
+        $lockDb->method('disconnect')->willReturnCallback(static function () use ($innerFixture): void {
+            $innerFixture->disconnected = true;
+            $innerFixture->connection = null;
+        });
+        $lockDb->method('getPrefix')->willReturn('fixture_');
+        $lockDb->method('quote')->willReturnCallback(static fn (string $s): string => "'" . str_replace("'", "''", $s) . "'");
+        $lockDb->method('quoteName')->willReturnCallback(static fn (string $s): string => chr(96) . $s . chr(96));
+        $lockDb->method('loadResult')->willReturnCallback(static function () use ($innerFixture, &$failRelease) {
+            $sql = $innerFixture->sql;
+            $innerFixture->queries[] = $sql;
+            if (str_starts_with($sql, 'SELECT installation_id')) {
+                return '11111111-2222-4333-8444-555555555555';
+            }
+            if (str_starts_with($sql, 'SELECT RELEASE_LOCK') && $failRelease) {
+                throw new \RuntimeException('MySQL server has gone away during RELEASE_LOCK');
+            }
+            return 1;
+        });
+        $lockDb->method('execute')->willReturn(true);
+
+        $store = new Store($lockDb);
+        $returned = $store->withOrderLock(42, static fn (): string => 'committed-value');
+        self::assertSame('committed-value', $returned);
+        self::assertTrue($innerFixture->disconnected);
+        self::assertNull($innerFixture->monitor);
+
+        $getLockQueries = array_values(array_filter(
+            $innerFixture->queries,
+            static fn (string $sql): bool => str_starts_with($sql, 'SELECT GET_LOCK(')
+        ));
+        self::assertCount(1, $getLockQueries);
+        self::assertMatchesRegularExpression("/\\ASELECT GET_LOCK\\('([^']+)', 5\\)\\z/", $getLockQueries[0]);
+        preg_match("/'([^']+)'/", $getLockQueries[0], $lockMatch);
+        self::assertLessThanOrEqual(64, strlen($lockMatch[1]));
+    }
+
+    public function testRefundSeqColumnMigrationIsIdempotentViaInformationSchema(): void
+    {
+        require_once __DIR__ . '/../script.php';
+        $columnExists = 0;
+        [$db, $fixture] = $this->database(static function (string $sql) use (&$columnExists) {
+            if (str_contains($sql, 'information_schema.COLUMNS')) {
+                return $columnExists;
+            }
+            if (str_starts_with($sql, 'ALTER TABLE')) {
+                $columnExists = 1;
+                return true;
+            }
+            return true;
+        });
+
+        self::assertTrue(\PlgHikashoppaymentPaymosInstallerScript::ensureRefundSeqColumn($db));
+        self::assertSame(1, $columnExists);
+        self::assertTrue(\PlgHikashoppaymentPaymosInstallerScript::ensureRefundSeqColumn($db));
+
+        self::assertCount(3, $fixture->queries);
+        self::assertStringContainsString("TABLE_NAME = 'fixture_hikashop_paymos_refund' AND COLUMN_NAME = 'seq'", $fixture->queries[0]);
+        self::assertSame(
+            'ALTER TABLE `#__hikashop_paymos_refund` ADD COLUMN `seq` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT FIRST, ADD UNIQUE KEY `seq` (`seq`)',
+            $fixture->queries[1]
+        );
+    }
+
+    public function testInstallerScriptSupportsJoomlaAndHikaShop5And6UninstallAndDiscoverInstall(): void
+    {
+        $script = <<<'PHP'
+declare(strict_types=1);
+namespace Joomla\Database {
+    interface DatabaseInterface
+    {
+    }
+}
+namespace Joomla\CMS {
+    final class Factory
+    {
+        public static object $database;
+        public static array $messages = [];
+
+        public static function getContainer(): object
+        {
+            return new class {
+                public function get(string $id): object
+                {
+                    return Factory::$database;
+                }
+            };
+        }
+
+        public static function getApplication(): object
+        {
+            return new class {
+                public function enqueueMessage(string $message, string $type): void
+                {
+                    Factory::$messages[] = $message;
+                }
+            };
+        }
+    }
+}
+namespace Joomla\CMS\Component {
+    final class ComponentHelper
+    {
+        public static function isEnabled(string $option): bool
+        {
+            return $option === 'com_hikashop';
+        }
+    }
+}
+namespace Joomla\CMS\Installer {
+    final class Installer
+    {
+        public static string $hikaVersion = '6.9.0';
+
+        public static function parseXMLInstallFile(string $path): array
+        {
+            return ['version' => self::$hikaVersion];
+        }
+    }
+}
+namespace {
+    define('_JEXEC', 1);
+    define('JVERSION', '5.5.0-rc1');
+    define('JPATH_ADMINISTRATOR', '/fixture/administrator');
+    require $argv[1];
+
+    final class ScriptFixtureDb implements \Joomla\Database\DatabaseInterface
+    {
+        public array $queries = [];
+        public array $tables = [];
+        public array $columns = [];
+
+        public function getPrefix(): string { return 'fixture_'; }
+        public function getServerType(): string { return 'mysql'; }
+        public function quote(string $text): string { return "'" . $text . "'"; }
+        public function quoteName(string $name): string { return '`' . $name . '`'; }
+
+        public function setQuery(string $sql): self
+        {
+            $this->queries[] = $sql;
+            return $this;
+        }
+
+        public function loadAssocList(string $key, string $column): array
+        {
+            $tables = ['order', 'history', 'product', 'order_product', 'discount', 'user'];
+            return array_fill_keys(array_map(static fn (string $table): string => 'fixture_hikashop_' . $table, $tables), 'InnoDB');
+        }
+
+        public function loadResult(): int
+        {
+            $sql = end($this->queries);
+            if (str_contains($sql, 'information_schema.TABLES') && preg_match("/TABLE_NAME = '([^']+)'/", $sql, $m)) {
+                return isset($this->tables[$m[1]]) ? 1 : 0;
+            }
+            if (str_contains($sql, 'information_schema.COLUMNS')
+                && preg_match("/TABLE_NAME = '([^']+)' AND COLUMN_NAME = '([^']+)'/", $sql, $m)) {
+                return isset($this->columns[$m[1]][$m[2]]) ? 1 : 0;
+            }
+            return 0;
+        }
+
+        public function execute(): bool
+        {
+            $sql = end($this->queries);
+            if (preg_match('/CREATE TABLE IF NOT EXISTS `#__([a-z_]+)`/', $sql, $m)) {
+                $this->tables['fixture_' . $m[1]] = true;
+                if ($m[1] === 'hikashop_paymos_attempt') {
+                    $this->columns['fixture_hikashop_paymos_attempt']['products_json'] = true;
+                }
+                if ($m[1] === 'hikashop_paymos_refund') {
+                    $this->columns['fixture_hikashop_paymos_refund']['seq'] = true;
+                }
+            }
+            return true;
+        }
+    }
+
+    $installer = new \PlgHikashoppaymentPaymosInstallerScript();
+
+    $joomlaMatrix = [];
+    foreach (['4.4.9', '5.0.0', '5.4.10', '5.5.0-rc1', '6.0.0-dev', '6.2.1', '6.9.0', '7.0.0-dev', '7.0.0', ''] as $v) {
+        $joomlaMatrix[$v] = \PlgHikashoppaymentPaymosInstallerScript::isSupportedJoomlaVersion($v);
+    }
+    $hikaMatrix = [];
+    foreach (['4.7.0', '5.0.0', '5.1.2', '6.8.0', '6.8.1', '6.9.0-rc1', '7.0.0-dev', '7.0.0', ''] as $v) {
+        $hikaMatrix[$v] = \PlgHikashoppaymentPaymosInstallerScript::isSupportedHikaShopVersion($v);
+    }
+
+    // 1. Preflight accepts Joomla 5.5.0-rc1 + HikaShop 6.9.0 and HikaShop 5.0.0; rejects HikaShop 7.0.0.
+    \Joomla\CMS\Factory::$database = $db1 = new ScriptFixtureDb();
+    \Joomla\CMS\Installer\Installer::$hikaVersion = '6.9.0';
+    $preflight69 = $installer->preflight('install', null);
+
+    \Joomla\CMS\Installer\Installer::$hikaVersion = '5.0.0';
+    $preflight50 = $installer->preflight('install', null);
+
+    \Joomla\CMS\Installer\Installer::$hikaVersion = '7.0.0';
+    $preflight70 = $installer->preflight('install', null);
+
+    // 2. discover_install executes install.mysql.utf8.sql creating all 8 tables before column checks.
+    \Joomla\CMS\Factory::$database = $dbDiscover = new ScriptFixtureDb();
+    $discoverOk = $installer->postflight('discover_install', null);
+    $createdCount = count(array_filter($dbDiscover->queries, static fn (string $sql): bool => str_starts_with($sql, 'CREATE TABLE IF NOT EXISTS')));
+    $discoverAlters = array_values(array_filter($dbDiscover->queries, static fn (string $sql): bool => str_starts_with($sql, 'ALTER TABLE')));
+
+    // 3. uninstall unpublishes payment_type = 'paymos' rows in #__hikashop_payment.
+    \Joomla\CMS\Factory::$database = $dbUninstall = new ScriptFixtureDb();
+    $uninstallOk = $installer->uninstall(null);
+
+    echo json_encode([
+        'joomlaMatrix' => $joomlaMatrix,
+        'hikaMatrix' => $hikaMatrix,
+        'preflight69' => $preflight69,
+        'preflight50' => $preflight50,
+        'preflight70' => $preflight70,
+        'discoverOk' => $discoverOk,
+        'createdCount' => $createdCount,
+        'discoverAlters' => $discoverAlters,
+        'uninstallOk' => $uninstallOk,
+        'uninstallQueries' => $dbUninstall->queries,
+    ], JSON_THROW_ON_ERROR);
+}
+PHP;
+        $cmd = [PHP_BINARY];
+        $ini = php_ini_loaded_file();
+        if (is_string($ini) && $ini !== '') {
+            $cmd[] = '-c';
+            $cmd[] = $ini;
+        }
+        $cmd = array_merge($cmd, ['-d', 'display_errors=stderr', '-r', $script, dirname(__DIR__) . '/script.php']);
+        $process = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        self::assertIsResource($process);
+        fclose($pipes[0]);
+        $output = stream_get_contents($pipes[1]);
+        $errors = stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        self::assertSame(0, proc_close($process), (string) $errors);
+
+        $data = json_decode((string) $output, true, 512, JSON_THROW_ON_ERROR);
+        self::assertSame([
+            '4.4.9' => false,
+            '5.0.0' => true,
+            '5.4.10' => true,
+            '5.5.0-rc1' => true,
+            '6.0.0-dev' => true,
+            '6.2.1' => true,
+            '6.9.0' => true,
+            '7.0.0-dev' => false,
+            '7.0.0' => false,
+            '' => false,
+        ], $data['joomlaMatrix']);
+        self::assertSame([
+            '4.7.0' => false,
+            '5.0.0' => true,
+            '5.1.2' => true,
+            '6.8.0' => true,
+            '6.8.1' => true,
+            '6.9.0-rc1' => true,
+            '7.0.0-dev' => false,
+            '7.0.0' => false,
+            '' => false,
+        ], $data['hikaMatrix']);
+        self::assertTrue($data['preflight69']);
+        self::assertTrue($data['preflight50']);
+        self::assertFalse($data['preflight70']);
+        self::assertTrue($data['discoverOk']);
+        self::assertSame(8, $data['createdCount']);
+        self::assertSame([], $data['discoverAlters']);
+        self::assertTrue($data['uninstallOk']);
+        self::assertSame(
+            ["UPDATE `#__hikashop_payment` SET payment_published = 0 WHERE payment_type = 'paymos'"],
+            $data['uninstallQueries']
+        );
     }
 
     public function testDescriptionSelectionSupportsPublishedMinimumSdkApi(): void
@@ -949,8 +1258,15 @@ namespace {
     echo json_encode($observations, JSON_THROW_ON_ERROR);
 }
 PHP;
+        $cmd = [PHP_BINARY];
+        $ini = php_ini_loaded_file();
+        if (is_string($ini) && $ini !== '') {
+            $cmd[] = '-c';
+            $cmd[] = $ini;
+        }
+        $cmd = array_merge($cmd, ['-d', 'display_errors=stderr', '-r', $script, dirname(__DIR__) . '/script.php']);
         $process = proc_open(
-            [PHP_BINARY, '-d', 'display_errors=stderr', '-r', $script, dirname(__DIR__) . '/script.php'],
+            $cmd,
             [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
             $pipes
         );

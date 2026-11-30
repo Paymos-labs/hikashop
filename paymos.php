@@ -39,6 +39,8 @@ class plgHikashoppaymentPaymos extends hikashopPaymentPlugin
     private ?ConnectAdmin $connect = null;
     private ?Payments $payments = null;
     private ?RefundAdapter $refunds = null;
+    /** @var array<int, bool> */
+    private array $methodReadyCache = [];
 
     public static function getSubscribedEvents(): array
     {
@@ -59,6 +61,55 @@ class plgHikashoppaymentPaymos extends hikashopPaymentPlugin
             $this->bootServices();
             echo $this->connect->renderConnection(self::nativeId($element->payment_id ?? null));
         } catch (Throwable) {
+            Factory::getApplication()->enqueueMessage(Text::_('PLG_HIKASHOPPAYMENT_PAYMOS_STATUS_UNAVAILABLE'), 'error');
+        }
+    }
+
+    public function checkPaymentDisplay(&$method, &$order): bool
+    {
+        $parent = get_parent_class($this);
+        if (is_string($parent) && method_exists($parent, 'checkPaymentDisplay') && !parent::checkPaymentDisplay($method, $order)) {
+            return false;
+        }
+        if (($method->payment_type ?? null) !== $this->name) {
+            return false;
+        }
+
+        $methodId = self::nativeId($method->payment_id ?? null);
+        if ($methodId === 0) {
+            return false;
+        }
+
+        try {
+            $this->bootServices();
+            if (!Payments::hasPositiveOrderTotal($order)) {
+                return false;
+            }
+            return $this->isMethodReadyCached($methodId);
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    public function onBeforeOrderCreate(&$order, &$do): void
+    {
+        if (!$do || ($order->order_payment_method ?? null) !== $this->name) {
+            return;
+        }
+
+        $methodId = self::nativeId($order->order_payment_id ?? null);
+        $allowed = false;
+        try {
+            if ($methodId > 0) {
+                $this->bootServices();
+                $allowed = Payments::hasPositiveOrderTotal($order) && $this->isMethodReadyCached($methodId);
+            }
+        } catch (Throwable) {
+            $allowed = false;
+        }
+
+        if (!$allowed) {
+            $do = false;
             Factory::getApplication()->enqueueMessage(Text::_('PLG_HIKASHOPPAYMENT_PAYMOS_STATUS_UNAVAILABLE'), 'error');
         }
     }
@@ -103,9 +154,12 @@ class plgHikashoppaymentPaymos extends hikashopPaymentPlugin
             try {
                 $this->bootServices();
                 $raw = file_get_contents('php://input', false, null, 0, Payments::MAX_WEBHOOK_BYTES + 1);
-                $signature = $server->get('HTTP_X_WEBHOOK_SIGNATURE', '', 'raw');
+                $signature = Payments::extractSignatureHeader([
+                    'HTTP_X_WEBHOOK_SIGNATURE' => $server->get('HTTP_X_WEBHOOK_SIGNATURE', '', 'raw'),
+                    'REDIRECT_HTTP_X_WEBHOOK_SIGNATURE' => $server->get('REDIRECT_HTTP_X_WEBHOOK_SIGNATURE', '', 'raw'),
+                ]);
                 if ($raw !== false) {
-                    $code = $this->payments->webhook($raw, is_string($signature) ? $signature : '');
+                    $code = $this->payments->webhook($raw, $signature);
                 }
             } catch (Throwable) {
                 // HikaShop copies callback output to its payment log.
@@ -183,20 +237,36 @@ class plgHikashoppaymentPaymos extends hikashopPaymentPlugin
         }
         require_once $autoload;
 
+        $app = Factory::getApplication();
         $store = self::$store ??= new Store(Factory::getContainer()->get(DatabaseInterface::class));
-        $secret = (string) Factory::getApplication()->get('secret', '');
-        $connect = new ConnectAdmin($store, Uri::root(), $secret);
+        $secret = (string) $app->get('secret', '');
+        $siteUrl = ConnectAdmin::resolveSiteUrl($app->get('live_site', ''), Uri::root());
+        $connect = new ConnectAdmin($store, $siteUrl, $secret);
         $refunds = new RefundAdapter($store, $connect, static function (int $orderId, string $status, array $history): void {
             // Call the order class directly so HikaShop applies the verified refund status.
             hikashop_get('class.order')->modifyOrder($orderId, $status, 'paymos', $history, null);
         });
-        $payments = new Payments($store, $connect, static function (int $orderId, string $marker): void {
-            hikashop_get('class.order')->modifyOrder($orderId, 'confirmed', 'paymos', ['notified' => 0, 'data' => $marker], null);
+        $payments = new Payments($store, $connect, static function (int $orderId, string $marker, string $status = 'confirmed'): void {
+            hikashop_get('class.order')->modifyOrder($orderId, $status, 'paymos', ['notified' => 0, 'data' => $marker], null);
         }, [$refunds, 'callback']);
 
         $this->payments = $payments;
         $this->refunds = $refunds;
         $this->connect = $connect;
+    }
+
+    private function isMethodReadyCached(int $methodId): bool
+    {
+        if (array_key_exists($methodId, $this->methodReadyCache)) {
+            return $this->methodReadyCache[$methodId];
+        }
+
+        try {
+            $this->bootServices();
+            return $this->methodReadyCache[$methodId] = $this->payments->isMethodReady($methodId);
+        } catch (Throwable) {
+            return $this->methodReadyCache[$methodId] = false;
+        }
     }
 
     private static function nativeId(mixed $value): int

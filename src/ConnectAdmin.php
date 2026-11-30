@@ -58,7 +58,7 @@ final class ConnectAdmin
                 $user = $app->getIdentity();
                 $session = $app->getSession();
                 $method = $input->server->getString('REQUEST_METHOD');
-                if (!$user->guest && (int) $user->id > 0 && !$session->isNew() && $method === 'POST') {
+                if ($user !== null && !$user->guest && (int) $user->id > 0 && !$session->isNew() && $method === 'POST') {
                     $post = $input->post;
                     // A live Joomla session and the exact form token must be present in POST.
                     $csrf = $post->get(Session::getFormToken(), null, 'raw') === '1' && Session::checkToken('post');
@@ -137,6 +137,12 @@ final class ConnectAdmin
         }
     }
 
+    public static function resolveSiteUrl(mixed $liveSite, string $uriRoot): string
+    {
+        $configured = is_string($liveSite) ? trim($liveSite) : '';
+        return $configured !== '' ? $configured : trim($uriRoot);
+    }
+
     /** @return array<string, array<string, mixed>> */
     public function credentials(int $methodId): array
     {
@@ -147,7 +153,13 @@ final class ConnectAdmin
         }
 
         $data = AesGcmEnvelope::open($envelope, $this->material(), self::aad($methodId, 'credentials'));
-        if (($data['plugin'] ?? null) !== self::CMS || ($data['source_url'] ?? null) !== $this->sourceUrl()) {
+        $storedSource = is_string($data['source_url'] ?? null) ? $data['source_url'] : '';
+        try {
+            $normalizedStored = $storedSource !== '' ? $this->canonicalSource($storedSource) : null;
+        } catch (\InvalidArgumentException) {
+            $normalizedStored = null;
+        }
+        if (($data['plugin'] ?? null) !== self::CMS || $normalizedStored !== $this->sourceUrl()) {
             throw new \RuntimeException('paymos_store_binding_changed');
         }
         return $this->normalizeCredentials($data['environments'] ?? []);
@@ -169,19 +181,24 @@ final class ConnectAdmin
         }
 
         $connected = false;
+        $bindingChanged = false;
         try {
             $connected = $this->credentials($methodId) !== [];
+        } catch (\RuntimeException $error) {
+            $bindingChanged = $error->getMessage() === 'paymos_store_binding_changed';
         } catch (\Throwable) {
             // A moved installation or unreadable key needs a new approval.
         }
 
         $mode = $connected ? $this->mode($methodId) : 'sandbox';
         $attrs = $this->panelAttributes($app, $methodId);
-        $status = self::label($connected ? 'STATUS_CONNECTED' : 'STATUS_DISCONNECTED');
+        $statusKey = $connected ? 'STATUS_CONNECTED' : ($bindingChanged ? 'STATUS_BINDING_CHANGED' : 'STATUS_DISCONNECTED');
+        $status = self::label($statusKey);
+        $statusAttrs = $bindingChanged ? ' class="alert alert-warning" data-paymos-binding-changed="1"' : '';
         $controls = $connected ? '' : ' hidden';
         $sandbox = $mode === 'sandbox' ? ' selected' : '';
         $live = $mode === 'live' ? ' selected' : '';
-        return "<section $attrs><p data-paymos-status role=\"status\" aria-live=\"polite\">$status</p>"
+        return "<section $attrs><p data-paymos-status role=\"status\" aria-live=\"polite\"$statusAttrs>$status</p>"
             . self::button('start', 'CONNECT', 'btn btn-primary')
             . '<p data-paymos-device hidden><strong data-paymos-code></strong> '
             . '<a data-paymos-verification target="_blank" rel="noopener noreferrer">' . self::label('APPROVAL') . '</a></p>'
@@ -202,18 +219,29 @@ final class ConnectAdmin
         }
 
         $operation = self::safeId($options['operation_id'] ?? null);
-        $attrs = $this->panelAttributes($app, $methodId) . " data-paymos-order=\"$orderId\""
-            . ' data-paymos-request-token="' . bin2hex(random_bytes(16)) . '"';
+        $attrs = $this->panelAttributes($app, $methodId) . " data-paymos-order=\"$orderId\"";
         if ($operation !== null) {
             $attrs .= ' data-paymos-operation="' . self::escape($operation) . '"';
         }
 
         $buttons = self::button('reconcile', $operation === null ? 'CHECK_PAYMENT' : 'CHECK_REFUND');
         if (($options['allow_full'] ?? false) === true) {
-            $buttons .= ' ' . self::button('refund', 'REFUND_FULL', 'btn btn-outline-secondary', ' data-paymos-refund-mode="full"');
+            $fullToken = bin2hex(random_bytes(16));
+            $buttons .= ' ' . self::button(
+                'refund',
+                'REFUND_FULL',
+                'btn btn-outline-secondary',
+                ' data-paymos-refund-mode="full" data-paymos-request-token="' . $fullToken . '"'
+            );
         }
         if (($options['allow_overpayment'] ?? false) === true) {
-            $buttons .= ' ' . self::button('refund', 'REFUND_OVERPAYMENT', 'btn btn-outline-secondary', ' data-paymos-refund-mode="overpayment"');
+            $overpaymentToken = bin2hex(random_bytes(16));
+            $buttons .= ' ' . self::button(
+                'refund',
+                'REFUND_OVERPAYMENT',
+                'btn btn-outline-secondary',
+                ' data-paymos-refund-mode="overpayment" data-paymos-request-token="' . $overpaymentToken . '"'
+            );
         }
 
         $state = $options['status'] ?? null;
@@ -489,15 +517,15 @@ final class ConnectAdmin
         return 'paymos-hikashop-v1:' . $methodId . ':' . $purpose;
     }
 
-    private function canConfigure(object $user): bool
+    private function canConfigure(?object $user): bool
     {
-        return !$user->guest && $user->authorise('core.manage', 'com_hikashop')
+        return $user !== null && !$user->guest && $user->authorise('core.manage', 'com_hikashop')
             && ($user->authorise('core.admin', 'com_hikashop') || $user->authorise('core.options', 'com_hikashop'));
     }
 
-    private function canManageOrders(object $user): bool
+    private function canManageOrders(?object $user): bool
     {
-        return !$user->guest && $user->authorise('core.manage', 'com_hikashop') && $user->authorise('core.edit', 'com_hikashop')
+        return $user !== null && !$user->guest && $user->authorise('core.manage', 'com_hikashop') && $user->authorise('core.edit', 'com_hikashop')
             && function_exists('hikashop_config') && function_exists('hikashop_isAllowed')
             && \hikashop_isAllowed(\hikashop_config()->get('acl_order_manage', 'all'));
     }
@@ -510,7 +538,7 @@ final class ConnectAdmin
             // Joomla resolves the file from its installation root and adds the public base path.
             $assets->registerAndUseScript($asset, 'media/plg_hikashoppayment_paymos/admin.js',
                 ['version' => 'auto'], ['defer' => true], ['core']);
-            foreach (array_merge(self::ORDER_STATUSES, ['waiting', 'connected', 'disconnected', 'mode_saved', 'forbidden',
+            foreach (array_merge(self::ORDER_STATUSES, ['waiting', 'connected', 'disconnected', 'binding_changed', 'mode_saved', 'forbidden',
                 'not_found', 'unavailable', 'invalid_request', 'https_required', 'device_expired', 'device_denied',
                 'binding_mismatch', 'working']) as $status) {
                 Text::script('PLG_HIKASHOPPAYMENT_PAYMOS_STATUS_' . strtoupper($status));

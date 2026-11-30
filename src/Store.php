@@ -86,7 +86,7 @@ final class Store
         return $row;
     }
 
-    /** @return array{order_id:int,method_id:int,order_payment_method:string,order_status:string,amount:string,currency:string}|null */
+    /** @return array{order_id:int,method_id:int,order_payment_method:string,order_status:string,amount:string,currency:string,currency_id:int}|null */
     public function nativeOrder(int $orderId, bool $forUpdate = false): ?array
     {
         if ($orderId < 1) {
@@ -125,7 +125,39 @@ final class Store
             'order_status' => (string) $row['order_status'],
             'amount' => $amount,
             'currency' => strtoupper($currency),
+            'currency_id' => $currencyId,
         ];
+    }
+
+    /** @return array{created:string,confirmed:string} */
+    public function orderStatusConfig(): array
+    {
+        $table = $this->db->quoteName('#__hikashop_config');
+        $rows = $this->db->setQuery(
+            "SELECT config_namekey, config_value FROM $table"
+            . " WHERE config_namekey IN ('order_created_status', 'order_confirmed_status')"
+        )->loadAssocList();
+        $created = 'created';
+        $confirmed = 'confirmed';
+        if (is_array($rows)) {
+            foreach ($rows as $row) {
+                if (!is_array($row)) {
+                    continue;
+                }
+                $key = $row['config_namekey'] ?? null;
+                $value = is_string($row['config_value'] ?? null) ? trim($row['config_value']) : '';
+                if ($value === '') {
+                    continue;
+                }
+                if ($key === 'order_created_status') {
+                    $created = $value;
+                } elseif ($key === 'order_confirmed_status') {
+                    $confirmed = $value;
+                }
+            }
+        }
+
+        return ['created' => $created, 'confirmed' => $confirmed];
     }
 
     public function withOrderLock(int $orderId, callable $action): mixed
@@ -144,7 +176,7 @@ final class Store
         $name = 'paymos:hika:' . substr(hash('sha256', $this->installationId() . ':' . $this->db->getPrefix() . ':' . $orderId), 0, 52);
         $quotedName = $this->db->quote($name);
         $previousMonitor = $this->db->getMonitor();
-        $acquired = $this->db->setQuery("SELECT GET_LOCK($quotedName, 0)")->loadResult();
+        $acquired = $this->db->setQuery("SELECT GET_LOCK($quotedName, 5)")->loadResult();
         if ((string) $acquired !== '1') {
             throw new \RuntimeException('paymos_order_busy');
         }
@@ -186,10 +218,13 @@ final class Store
                 if ($this->sameConnection()) {
                     $this->db->setQuery("SELECT RELEASE_LOCK($quotedName)")->loadResult();
                 }
-            } catch (\Throwable $failure) {
-                // Closing the original session releases its advisory lock.
-                $this->disconnectLockedConnection();
-                throw $failure;
+            } catch (\Throwable) {
+                // Closing the original session releases its advisory lock without masking committed work or action errors.
+                try {
+                    $this->disconnectLockedConnection();
+                } catch (\Throwable) {
+                    // Best-effort disconnect on a failed handle.
+                }
             } finally {
                 $this->db->setMonitor($previousMonitor);
                 $this->lockedOrder = null;
@@ -455,13 +490,38 @@ final class Store
         $this->write("INSERT INTO $table (order_id, invoice_id, effect, marker) VALUES ($values)");
     }
 
+    /** @return list<int> */
+    public function connectedMethodIds(): array
+    {
+        $table = $this->db->quoteName(self::CONNECTIONS);
+        $rows = $this->db->setQuery(
+            "SELECT method_id FROM $table WHERE credentials_envelope IS NOT NULL ORDER BY method_id ASC"
+        )->loadAssocList();
+        if (!is_array($rows)) {
+            return [];
+        }
+
+        $ids = [];
+        foreach ($rows as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $id = $this->positiveId($row['method_id'] ?? null);
+            if ($id !== null) {
+                $ids[] = $id;
+            }
+        }
+
+        return $ids;
+    }
+
     public function connection(int $methodId): ?array
     {
         $table = $this->db->quoteName(self::CONNECTIONS);
         $row = $this->row("SELECT * FROM $table WHERE method_id = $methodId");
         if ($row !== null) {
             foreach (['method_id', 'device_user_id', 'device_expires_at', 'device_poll_at'] as $field) {
-                if ($row[$field] !== null) {
+                if (($row[$field] ?? null) !== null) {
                     $row[$field] = (int) $row[$field];
                 }
             }

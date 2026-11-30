@@ -10,6 +10,7 @@ namespace PaymosHikaShop;
 use Closure;
 use Paymos\Client;
 use Paymos\ClientConfig;
+use Paymos\Exception\ApiException;
 use Paymos\Exception\DuplicateEventException;
 use Paymos\Exception\EventInProgressException;
 use Paymos\Exception\SignatureMismatchException;
@@ -23,6 +24,7 @@ use Paymos\Plugin\InvoiceReplacement;
 use Paymos\Plugin\InvoiceReplacementResult;
 use Paymos\Plugin\InvoiceReverseVerifier;
 use Paymos\Webhook\MultiEnvironmentWebhookVerifier;
+use Paymos\Webhook\WebhookVerifier;
 
 defined('_JEXEC') or die;
 
@@ -48,6 +50,8 @@ final class Payments
     private readonly Closure $projectOrder;
     private readonly ?Closure $onVerifiedWithdrawal;
     private readonly Closure $clientFactory;
+    /** @var array<int, bool> */
+    private array $methodReadyCache = [];
 
     /**
      * $projectOrder writes the HikaShop status and an exact history_data marker through
@@ -67,6 +71,114 @@ final class Payments
                 $keys['api_key'], $keys['api_secret'], $keys['base_url'], 15
             ))
             : Closure::fromCallable($clientFactory);
+    }
+
+    public function isMethodReady(int $methodId): bool
+    {
+        if ($methodId < 1) {
+            return false;
+        }
+        if (array_key_exists($methodId, $this->methodReadyCache)) {
+            return $this->methodReadyCache[$methodId];
+        }
+
+        try {
+            $native = $this->store->nativeMethod($methodId);
+            if ($native === null || ($native['payment_published'] ?? 0) !== 1) {
+                return $this->methodReadyCache[$methodId] = false;
+            }
+            $mode = $this->connect->mode($methodId);
+            $keys = $this->connect->credentials($methodId)[$mode] ?? null;
+            $ready = is_array($keys)
+                && is_string($keys['api_key'] ?? null) && $keys['api_key'] !== ''
+                && is_string($keys['api_secret'] ?? null) && $keys['api_secret'] !== ''
+                && is_string($keys['project_id'] ?? null) && $keys['project_id'] !== '';
+            return $this->methodReadyCache[$methodId] = $ready;
+        } catch (\Throwable) {
+            return $this->methodReadyCache[$methodId] = false;
+        }
+    }
+
+    public static function hasPositiveOrderTotal(mixed $order): bool
+    {
+        if (!is_object($order)) {
+            return false;
+        }
+
+        $raw = null;
+        if (isset($order->order_full_price) && $order->order_full_price !== '') {
+            $raw = $order->order_full_price;
+        } else {
+            $totals = [$order->full_total ?? null];
+            if (is_object($order->cart ?? null)) {
+                $totals[] = $order->cart->full_total ?? null;
+            }
+            foreach ($totals as $total) {
+                if (!is_object($total) || !isset($total->prices) || !is_array($total->prices) || $total->prices === []) {
+                    continue;
+                }
+                $first = reset($total->prices);
+                if (!is_object($first)) {
+                    continue;
+                }
+                if (isset($first->price_value_with_tax) && $first->price_value_with_tax !== '') {
+                    $raw = $first->price_value_with_tax;
+                    break;
+                }
+                if (isset($first->price_value) && $first->price_value !== '') {
+                    $raw = $first->price_value;
+                    break;
+                }
+            }
+        }
+
+        if ($raw === null) {
+            return false;
+        }
+        if (is_int($raw) || is_float($raw)) {
+            return is_finite((float) $raw) && (float) $raw > 0.0;
+        }
+        if (is_string($raw)) {
+            $normalized = AmountGuard::normalizeDecimal($raw);
+            return $normalized !== null && $normalized !== '0' && $normalized[0] !== '-';
+        }
+
+        return false;
+    }
+
+    /**
+     * @param array<string, mixed> $server
+     * @param array<string, mixed>|null $headers
+     */
+    public static function extractSignatureHeader(array $server, ?array $headers = null): string
+    {
+        foreach (['HTTP_X_WEBHOOK_SIGNATURE', 'REDIRECT_HTTP_X_WEBHOOK_SIGNATURE'] as $key) {
+            $value = $server[$key] ?? null;
+            if (is_string($value) && trim($value) !== '') {
+                return trim($value);
+            }
+        }
+
+        if ($headers === null) {
+            if (function_exists('getallheaders')) {
+                $fetched = getallheaders();
+                $headers = is_array($fetched) ? $fetched : [];
+            } elseif (function_exists('apache_request_headers')) {
+                $fetched = apache_request_headers();
+                $headers = is_array($fetched) ? $fetched : [];
+            } else {
+                $headers = [];
+            }
+        }
+
+        foreach ($headers as $name => $value) {
+            if (is_string($name) && strcasecmp($name, 'X-Webhook-Signature') === 0
+                && is_string($value) && trim($value) !== '') {
+                return trim($value);
+            }
+        }
+
+        return '';
     }
 
     public function start(int $orderId, int $methodId): string
@@ -125,14 +237,20 @@ final class Payments
             }
             try {
                 $invoice = ($this->clientFactory)($keys, $environment)->invoices()->create($payload);
-            } catch (ValidationException $error) {
-                if ($error->statusCode() === 400 && $error->errorCode() === 'amount_too_many_decimals'
-                    && $error->field() === 'amount') {
+            } catch (ApiException $error) {
+                $statusCode = $error->statusCode();
+                $isAmountPrecision = $error instanceof ValidationException
+                    && $statusCode === 400
+                    && $error->errorCode() === 'amount_too_many_decimals'
+                    && $error->field() === 'amount';
+                $isDefinitivePreCreate = in_array($statusCode, [400, 401, 403, 404, 422], true)
+                    && $error->errorCode() !== 'idempotency_conflict';
+                if ($isDefinitivePreCreate && ($current['generation'] ?? null) !== $attempt['generation']) {
                     // This response proves that this POST did not create an invoice.
                     // It does not settle an earlier POST whose result was lost.
-                    if (($current['generation'] ?? null) !== $attempt['generation']) {
-                        $this->store->recordAttemptState($orderId, $attempt['generation'], 'rejected');
-                    }
+                    $this->store->recordAttemptState($orderId, $attempt['generation'], 'rejected');
+                }
+                if ($isAmountPrecision) {
                     throw new \RuntimeException('paymos_invalid_invoice_amount');
                 }
                 throw $error;
@@ -163,34 +281,65 @@ final class Payments
             return 401;
         }
 
-        try {
-            $payload = json_decode($rawBody, true, 64, JSON_THROW_ON_ERROR);
-        } catch (\JsonException) {
-            return 400;
-        }
-        if (!is_array($payload) || !EventStore::validId($payload['event_id'] ?? null)
-            || !is_string($payload['event_type'] ?? null) || trim($payload['event_type']) === ''
-            || !is_int($payload['version'] ?? null) || $payload['version'] < 1
-            || !is_int($payload['occurred_at'] ?? null) || $payload['occurred_at'] < 0
-            || !is_array($payload['data'] ?? null)) {
-            return 400;
-        }
-
-        $data = $payload['data'];
-        $invoiceId = $data['invoice_id'] ?? null;
-        if (!self::validInvoiceId($invoiceId)) {
-            return 400;
-        }
-        $type = $payload['event_type'];
-        $withdrawal = str_starts_with($type, 'withdrawal.');
-        if (!$withdrawal && !str_starts_with($type, 'invoice.')) {
-            return 400;
-        }
-
         $events = null;
         try {
-            // Unauthenticated input selects a credential candidate. No mutation or API
-            // call is made until the verifier checks the original bytes and reserves the event.
+            // Verify HMAC against all configured Paymos method webhook secrets BEFORE reading attempts
+            // or leaking 404/503 status differences to unauthenticated callers.
+            $matchedMethods = [];
+            foreach ($this->store->connectedMethodIds() as $candidateMethodId) {
+                try {
+                    $candidateCredentials = $this->connect->credentials($candidateMethodId);
+                } catch (\Throwable) {
+                    continue;
+                }
+                if ($candidateCredentials === []) {
+                    continue;
+                }
+                $envMatches = 0;
+                foreach ($candidateCredentials as $keys) {
+                    $secret = $keys['webhook_secret'] ?? null;
+                    if (!is_string($secret) || trim($secret) === '') {
+                        continue;
+                    }
+                    try {
+                        (new WebhookVerifier($secret))->assertValid($signature, $rawBody, $now);
+                        ++$envMatches;
+                    } catch (SignatureMismatchException | TimestampSkewException) {
+                        continue;
+                    }
+                }
+                if ($envMatches === 1) {
+                    $matchedMethods[$candidateMethodId] = $candidateCredentials;
+                }
+            }
+            if ($matchedMethods === []) {
+                return 401;
+            }
+
+            try {
+                $payload = json_decode($rawBody, true, 64, JSON_THROW_ON_ERROR);
+            } catch (\JsonException) {
+                return 400;
+            }
+            if (!is_array($payload) || !EventStore::validId($payload['event_id'] ?? null)
+                || !is_string($payload['event_type'] ?? null) || trim($payload['event_type']) === ''
+                || !is_int($payload['version'] ?? null) || $payload['version'] < 1
+                || !is_int($payload['occurred_at'] ?? null) || $payload['occurred_at'] < 0
+                || !is_array($payload['data'] ?? null)) {
+                return 400;
+            }
+
+            $data = $payload['data'];
+            $invoiceId = $data['invoice_id'] ?? null;
+            if (!self::validInvoiceId($invoiceId)) {
+                return 400;
+            }
+            $type = $payload['event_type'];
+            $withdrawal = str_starts_with($type, 'withdrawal.');
+            if (!$withdrawal && !str_starts_with($type, 'invoice.')) {
+                return 400;
+            }
+
             $attempt = $this->store->findAttemptByInvoice($invoiceId);
             $externalId = is_array($data['order'] ?? null) ? ($data['order']['external_id'] ?? null) : null;
             if ($attempt === null && !$withdrawal && is_string($externalId)
@@ -201,9 +350,9 @@ final class Payments
                 return 404;
             }
 
-            $credentials = $this->connect->credentials($attempt['method_id']);
-            if ($credentials === []) {
-                return 503;
+            $credentials = $matchedMethods[$attempt['method_id']] ?? null;
+            if ($credentials === null) {
+                return 401;
             }
 
             $events = new EventStore($this->store->database(), $attempt['method_id']);
@@ -288,16 +437,44 @@ final class Payments
                 || $attempt['method_id'] !== $methodId) {
                 throw new \RuntimeException('paymos_attempt_missing');
             }
-            if ($attempt['invoice_id'] === null) {
-                return 'review';
-            }
 
             [$client, $checkRefunds] = $this->clientFor($attempt);
-            [$result] = (new InvoiceReconciler($client))->reconcile([$attempt['invoice_id']]);
-            $this->store->assertOrderLock($orderId);
-            $invoice = $result->invoice();
-            if (!$this->matchesInvoice($invoice, $attempt, $attempt['invoice_id'])) {
-                throw new \RuntimeException('paymos_invoice_binding_conflict');
+            if ($attempt['invoice_id'] === null) {
+                if ($attempt['status'] === 'rejected') {
+                    return 'review';
+                }
+                $page = $client->invoices()->listPage([
+                    'external_order_id' => $attempt['external_order_id'],
+                    'limit' => 2,
+                ]);
+                $this->store->assertOrderLock($orderId);
+                $items = $page['items'] ?? null;
+                if (!is_array($items) || !array_is_list($items) || !array_key_exists('next_cursor', $page)
+                    || count($items) !== 1 || $page['next_cursor'] !== null || !is_array($items[0])) {
+                    return 'review';
+                }
+                $candidate = $items[0];
+                $candidateId = $candidate['invoice_id'] ?? null;
+                if (!self::validInvoiceId($candidateId) || !$this->matchesInvoice($candidate, $attempt, $candidateId)) {
+                    throw new \RuntimeException('paymos_invoice_binding_conflict');
+                }
+                if (self::trustedCheckoutUrl($candidate['payment_url'] ?? null, $candidateId)) {
+                    $invoice = $candidate;
+                } else {
+                    [$result] = (new InvoiceReconciler($client))->reconcile([$candidateId]);
+                    $this->store->assertOrderLock($orderId);
+                    $invoice = $result->invoice();
+                    if (!$this->matchesInvoice($invoice, $attempt, $candidateId)) {
+                        throw new \RuntimeException('paymos_invoice_binding_conflict');
+                    }
+                }
+            } else {
+                [$result] = (new InvoiceReconciler($client))->reconcile([$attempt['invoice_id']]);
+                $this->store->assertOrderLock($orderId);
+                $invoice = $result->invoice();
+                if (!$this->matchesInvoice($invoice, $attempt, $attempt['invoice_id'])) {
+                    throw new \RuntimeException('paymos_invoice_binding_conflict');
+                }
             }
 
             return $this->applyInvoice($attempt, $invoice, $this->isLate($invoice), $checkRefunds ? $client : null);
@@ -332,11 +509,30 @@ final class Payments
     {
         $order = $this->store->nativeOrder($orderId);
         if ($order === null || $order['method_id'] !== $methodId || $order['amount'] === '0'
-            || $order['amount'][0] === '-' || !in_array($order['order_status'], self::NATIVE_PAYABLE, true)
+            || $order['amount'][0] === '-' || !in_array($order['order_status'], $this->payableNativeStatuses(), true)
             || ($this->store->nativeMethod($methodId)['payment_published'] ?? 0) !== 1) {
             throw new \RuntimeException('paymos_order_not_payable');
         }
         return $order;
+    }
+
+    /** @return list<string> */
+    private function payableNativeStatuses(): array
+    {
+        $created = $this->store->orderStatusConfig()['created'];
+        return array_values(array_unique([$created, ...self::NATIVE_PAYABLE]));
+    }
+
+    private function confirmedNativeStatus(): string
+    {
+        return $this->store->orderStatusConfig()['confirmed'];
+    }
+
+    /** @return list<string> */
+    private function paidNativeStatuses(): array
+    {
+        $confirmed = $this->confirmedNativeStatus();
+        return array_values(array_unique([$confirmed, ...self::NATIVE_PAID_STATUSES]));
     }
 
     private function assertCheckoutSnapshot(array $attempt): void
@@ -493,7 +689,7 @@ final class Payments
                     && Store::isRecoverableNativeReview($attempt['review_reason'])) {
                     // The verified effect and its native history marker are already checked above.
                     $savedStatus = $this->store->nativeOrder($orderId, true)['order_status'] ?? null;
-                    if (in_array($savedStatus, self::NATIVE_PAID_STATUSES, true)) {
+                    if (in_array($savedStatus, $this->paidNativeStatuses(), true)) {
                         $resolvedReview = $attempt['review_reason'];
                     } else {
                         $review = $attempt['review_reason'];
@@ -580,33 +776,41 @@ final class Payments
 
         $invoiceId = $attempt['invoice_id'];
         $marker = 'paymos:paid:' . hash('sha256', $invoiceId);
+        $payableStatuses = $this->payableNativeStatuses();
+        $confirmedStatus = $this->confirmedNativeStatus();
+        $acceptedHistoryStatuses = array_values(array_unique([$confirmedStatus, self::NATIVE_PAID]));
         $effect = $this->store->findEffect($orderId, $invoiceId, self::EFFECT);
-        $history = $this->countNativeMarkers($orderId, $marker);
+        $history = $this->countNativeMarkers($orderId, $marker, $acceptedHistoryStatuses);
         if ($effect !== null || $history !== 0) {
-            return !in_array($order['order_status'], self::NATIVE_PAYABLE, true) && ($effect['marker'] ?? null) === $marker && $history === 1
+            return !in_array($order['order_status'], $payableStatuses, true) && ($effect['marker'] ?? null) === $marker && $history === 1
                 ? null : self::PROJECTION_UNVERIFIED;
         }
-        if (!in_array($order['order_status'], self::NATIVE_PAYABLE, true)) {
+        if (!in_array($order['order_status'], $payableStatuses, true)) {
             return Store::NATIVE_STATUS_CHANGED_REVIEW;
         }
 
-        ($this->projectOrder)($orderId, $marker);
+        ($this->projectOrder)($orderId, $marker, $confirmedStatus);
         $saved = $this->store->nativeOrder($orderId, true);
         if ($saved === null || !$this->matchesOrder($saved, $attempt)
-            || $saved['order_status'] !== self::NATIVE_PAID || $this->countNativeMarkers($orderId, $marker) !== 1) {
+            || $saved['order_status'] !== $confirmedStatus || $this->countNativeMarkers($orderId, $marker, [$confirmedStatus]) !== 1) {
             throw new \UnexpectedValueException(self::PROJECTION_UNVERIFIED);
         }
         $this->store->recordEffect($orderId, $invoiceId, self::EFFECT, $marker);
         return null;
     }
 
-    private function countNativeMarkers(int $orderId, string $marker): int
+    /** @param list<string> $statuses */
+    private function countNativeMarkers(int $orderId, string $marker, array $statuses): int
     {
         $db = $this->store->database();
         $table = $db->quoteName('#__hikashop_history');
         $data = $db->quote($marker);
+        $quotedStatuses = array_map(static fn (string $s): string => $db->quote($s), $statuses);
+        $statusClause = count($quotedStatuses) === 1
+            ? 'history_new_status = ' . $quotedStatuses[0]
+            : 'history_new_status IN (' . implode(', ', $quotedStatuses) . ')';
         $count = $db->setQuery("SELECT COUNT(*) FROM $table WHERE history_order_id = $orderId"
-            . " AND history_payment_method = 'paymos' AND history_new_status = 'confirmed' AND BINARY history_data = $data")->loadResult();
+            . " AND history_payment_method = 'paymos' AND $statusClause AND BINARY history_data = $data")->loadResult();
         if (!is_numeric($count)) {
             throw new \RuntimeException('paymos_history_unavailable');
         }

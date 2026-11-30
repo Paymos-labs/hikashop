@@ -977,6 +977,580 @@ final class PaymentFlowTest extends TestCase
         self::assertStringNotContainsString('hikashop_file', $queries);
     }
 
+    public function testExtractSignatureHeaderResolvesServerRedirectAndCaseInsensitiveHeaders(): void
+    {
+        $sig = 't=1700000000,v1=' . str_repeat('a', 64);
+        self::assertSame($sig, Payments::extractSignatureHeader(['HTTP_X_WEBHOOK_SIGNATURE' => " $sig "], []));
+        self::assertSame($sig, Payments::extractSignatureHeader([
+            'HTTP_X_WEBHOOK_SIGNATURE' => '',
+            'REDIRECT_HTTP_X_WEBHOOK_SIGNATURE' => $sig,
+        ], []));
+        self::assertSame($sig, Payments::extractSignatureHeader([], ['x-webhook-signature' => $sig]));
+        self::assertSame($sig, Payments::extractSignatureHeader([], ['X-WEBHOOK-SIGNATURE' => " $sig "]));
+        self::assertSame('', Payments::extractSignatureHeader(['HTTP_X_WEBHOOK_SIGNATURE' => '   '], ['Content-Type' => 'application/json']));
+    }
+
+    public function testIsMethodReadyAndOrderTotalGuardFailClosed(): void
+    {
+        [$payments, $fixture] = $this->scenario();
+        $fixture->queries = [];
+        self::assertTrue($payments->isMethodReady(17));
+        $queryCountAfterFirst = count($fixture->queries);
+        // Cached per request: second lookup performs zero extra DB queries.
+        self::assertTrue($payments->isMethodReady(17));
+        self::assertCount($queryCountAfterFirst, $fixture->queries);
+
+        // Disconnected method, unpublished method, and moved-binding method all fail closed.
+        self::assertFalse($payments->isMethodReady(0));
+        self::assertFalse($payments->isMethodReady(18));
+
+        [$disconnectedPayments, $disconnectedFixture] = $this->scenario();
+        $disconnectedFixture->connections = [];
+        self::assertFalse($disconnectedPayments->isMethodReady(17));
+
+        [$unpublishedPayments, $unpublishedFixture] = $this->scenario();
+        $unpublishedFixture->methods[17]['payment_published'] = 0;
+        self::assertFalse($unpublishedPayments->isMethodReady(17));
+
+        [$movedPayments, $movedFixture] = $this->scenario();
+        $movedFixture->connections[17]['credentials_envelope'] = 'corrupted-envelope';
+        self::assertFalse($movedPayments->isMethodReady(17));
+
+        // Strictly positive order total checks across HikaShop order/cart shapes.
+        self::assertTrue(Payments::hasPositiveOrderTotal((object) ['order_full_price' => '12.34000']));
+        self::assertTrue(Payments::hasPositiveOrderTotal((object) ['order_full_price' => 12.34]));
+        self::assertTrue(Payments::hasPositiveOrderTotal((object) ['full_total' => (object) ['prices' => [(object) ['price_value_with_tax' => 5.5]]]]));
+        self::assertTrue(Payments::hasPositiveOrderTotal((object) ['full_total' => (object) ['prices' => [(object) ['price_value' => '1.00']]]]));
+        self::assertTrue(Payments::hasPositiveOrderTotal((object) ['cart' => (object) ['full_total' => (object) ['prices' => [(object) ['price_value_with_tax' => 9.99]]]]]));
+        self::assertFalse(Payments::hasPositiveOrderTotal((object) ['order_full_price' => '0.00000']));
+        self::assertFalse(Payments::hasPositiveOrderTotal((object) ['order_full_price' => 0]));
+        self::assertFalse(Payments::hasPositiveOrderTotal((object) ['order_full_price' => '-5.00']));
+        self::assertFalse(Payments::hasPositiveOrderTotal((object) ['full_total' => (object) ['prices' => [(object) ['price_value_with_tax' => 0.0]]]]));
+        self::assertFalse(Payments::hasPositiveOrderTotal((object) []));
+        self::assertFalse(Payments::hasPositiveOrderTotal(null));
+    }
+
+    public function testPluginCheckPaymentDisplayAndOnBeforeOrderCreateFailClosed(): void
+    {
+        $script = <<<'PHP'
+declare(strict_types=1);
+namespace Joomla\Database {
+    interface DatabaseInterface {}
+}
+namespace Joomla\CMS\Event\Plugin {
+    final class AjaxEvent {}
+}
+namespace Joomla\CMS\Language {
+    final class Text
+    {
+        public static function _(string $key): string { return $key; }
+    }
+}
+namespace Joomla\CMS\Uri {
+    final class Uri
+    {
+        public static function root(): string { return 'https://shop.example/'; }
+    }
+}
+namespace Joomla\CMS {
+    final class Factory
+    {
+        public static object $db;
+        public static array $messages = [];
+        public static string $liveSite = '';
+
+        public static function getContainer(): object
+        {
+            return new class {
+                public function get(string $id): object { return Factory::$db; }
+            };
+        }
+
+        public static function getApplication(): object
+        {
+            return new class {
+                public function get(string $key, mixed $default = null): mixed
+                {
+                    if ($key === 'secret') {
+                        return 'plugin-test-secret';
+                    }
+                    if ($key === 'live_site') {
+                        return Factory::$liveSite;
+                    }
+                    return $default;
+                }
+
+                public function enqueueMessage(string $message, string $type): void
+                {
+                    Factory::$messages[] = [$type, $message];
+                }
+            };
+        }
+    }
+}
+namespace {
+    define('_JEXEC', 1);
+    $pluginDir = $argv[1];
+    $sdkSrc = $argv[2];
+    spl_autoload_register(static function (string $class) use ($pluginDir, $sdkSrc): void {
+        $map = [
+            'PaymosHikaShop\\' => $pluginDir . '/src/',
+            'Paymos\\' => $sdkSrc . '/',
+        ];
+        foreach ($map as $prefix => $base) {
+            if (str_starts_with($class, $prefix)) {
+                $file = $base . str_replace('\\', '/', substr($class, strlen($prefix))) . '.php';
+                if (is_file($file)) {
+                    require_once $file;
+                }
+                return;
+            }
+        }
+    });
+
+    class hikashopPaymentPlugin
+    {
+        public static function getSubscribedEvents(): array { return []; }
+        public function checkPaymentDisplay(&$method, &$order): bool { return true; }
+    }
+
+    // Create a temporary autoload bridge only if vendor/autoload.php is absent in working tree.
+    require_once $pluginDir . '/paymos.php';
+
+    $installation = '11111111-2222-4333-8444-555555555555';
+    $envs = [];
+    foreach (['sandbox' => 'test', 'live' => 'live'] as $e => $p) {
+        $envs[$e] = ['api_key' => "pk_{$p}_x", 'api_secret' => "sk_{$p}_x", 'project_id' => 'prj_x', 'webhook_secret' => "whsec_{$p}_x"];
+    }
+    $envelope17 = \Paymos\Plugin\AesGcmEnvelope::seal(
+        ['plugin' => 'hikashop', 'source_url' => 'https://shop.example', 'environments' => $envs],
+        "plugin-test-secret\n$installation",
+        'paymos-hikashop-v1:17:credentials'
+    );
+
+    final class PluginGuardDb implements \Joomla\Database\DatabaseInterface
+    {
+        public string $sql = '';
+        public int $connectionReads = 0;
+        public array $connections = [];
+        public array $methods = [];
+        public string $installation;
+
+        public function __construct(string $installation, string $envelope17)
+        {
+            $this->installation = $installation;
+            $this->methods = [
+                17 => ['payment_id' => 17, 'payment_type' => 'paymos', 'payment_published' => 1],
+                19 => ['payment_id' => 19, 'payment_type' => 'paymos', 'payment_published' => 1],
+            ];
+            $this->connections = [
+                17 => ['method_id' => 17, 'mode' => 'sandbox', 'credentials_envelope' => $envelope17,
+                    'device_user_id' => null, 'device_expires_at' => null, 'device_poll_at' => null],
+            ];
+        }
+
+        public function quoteName(string $n): string { return "`$n`"; }
+        public function quote(string $v): string { return "'$v'"; }
+        public function setQuery(string $sql): self { $this->sql = $sql; return $this; }
+        public function loadResult(): mixed { return str_contains($this->sql, 'installation_id') ? $this->installation : null; }
+        public function loadAssoc(): ?array
+        {
+            if (preg_match('/hikashop_payment` WHERE payment_id = (\d+)/', $this->sql, $m)) {
+                return $this->methods[(int) $m[1]] ?? null;
+            }
+            if (preg_match('/hikashop_paymos_connection` WHERE method_id = (\d+)/', $this->sql, $m)) {
+                ++$this->connectionReads;
+                return $this->connections[(int) $m[1]] ?? null;
+            }
+            return null;
+        }
+    }
+
+    $db = new PluginGuardDb($installation, $envelope17);
+    \Joomla\CMS\Factory::$db = $db;
+
+    $plugin = new \plgHikashoppaymentPaymos();
+    // Inject Services cleanly using Reflection so test doesn't require vendor/autoload.php on disk.
+    $store = new \PaymosHikaShop\Store($db);
+    $connect = new \PaymosHikaShop\ConnectAdmin($store, 'https://shop.example', 'plugin-test-secret');
+    $payments = new \PaymosHikaShop\Payments($store, $connect, static function (): void {});
+    $ref = new \ReflectionClass($plugin);
+    foreach (['connect' => $connect, 'payments' => $payments] as $prop => $val) {
+        $p = $ref->getProperty($prop);
+        $p->setValue($plugin, $val);
+    }
+
+    $connectedMethod = (object) ['payment_id' => 17, 'payment_type' => 'paymos'];
+    $disconnectedMethod = (object) ['payment_id' => 19, 'payment_type' => 'paymos'];
+    $positiveCart = (object) ['full_total' => (object) ['prices' => [(object) ['price_value_with_tax' => 25.0]]]];
+    $zeroCart = (object) ['full_total' => (object) ['prices' => [(object) ['price_value_with_tax' => 0.0]]]];
+
+    $displayConnected = $plugin->checkPaymentDisplay($connectedMethod, $positiveCart);
+    $readsAfterFirst = $db->connectionReads;
+    $displayConnectedCached = $plugin->checkPaymentDisplay($connectedMethod, $positiveCart);
+    $readsAfterSecond = $db->connectionReads;
+    $displayDisconnected = $plugin->checkPaymentDisplay($disconnectedMethod, $positiveCart);
+    $displayZero = $plugin->checkPaymentDisplay($connectedMethod, $zeroCart);
+
+    $otherOrder = (object) ['order_payment_method' => 'paypal', 'order_payment_id' => 99, 'order_full_price' => '0.00000'];
+    $doOther = true;
+    $plugin->onBeforeOrderCreate($otherOrder, $doOther);
+
+    $badPaymosOrder = (object) ['order_payment_method' => 'paymos', 'order_payment_id' => 19, 'order_full_price' => '15.00000'];
+    $doBadPaymos = true;
+    $plugin->onBeforeOrderCreate($badPaymosOrder, $doBadPaymos);
+
+    $zeroPaymosOrder = (object) ['order_payment_method' => 'paymos', 'order_payment_id' => 17, 'order_full_price' => '0.00000'];
+    $doZeroPaymos = true;
+    $plugin->onBeforeOrderCreate($zeroPaymosOrder, $doZeroPaymos);
+
+    $goodPaymosOrder = (object) ['order_payment_method' => 'paymos', 'order_payment_id' => 17, 'order_full_price' => '15.00000'];
+    $doGoodPaymos = true;
+    $plugin->onBeforeOrderCreate($goodPaymosOrder, $doGoodPaymos);
+
+    echo json_encode([
+        'displayConnected' => $displayConnected,
+        'displayConnectedCached' => $displayConnectedCached,
+        'readsAfterFirst' => $readsAfterFirst,
+        'readsAfterSecond' => $readsAfterSecond,
+        'displayDisconnected' => $displayDisconnected,
+        'displayZero' => $displayZero,
+        'doOther' => $doOther,
+        'doBadPaymos' => $doBadPaymos,
+        'doZeroPaymos' => $doZeroPaymos,
+        'doGoodPaymos' => $doGoodPaymos,
+        'messagesCount' => count(\Joomla\CMS\Factory::$messages),
+    ], JSON_THROW_ON_ERROR);
+}
+PHP;
+        $cmd = [PHP_BINARY];
+        $ini = php_ini_loaded_file();
+        if (is_string($ini) && $ini !== '') {
+            $cmd[] = '-c';
+            $cmd[] = $ini;
+        }
+        $sdkSrc = is_dir(dirname(__DIR__) . '/vendor/paymos/php-sdk/src')
+            ? dirname(__DIR__) . '/vendor/paymos/php-sdk/src'
+            : dirname(__DIR__, 2) . '/php-sdk/src';
+        $cmd = array_merge($cmd, [
+            '-d', 'display_errors=stderr', '-r', $script,
+            dirname(__DIR__), $sdkSrc,
+        ]);
+        $process = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        self::assertIsResource($process);
+        fclose($pipes[0]);
+        $output = stream_get_contents($pipes[1]);
+        $errors = stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        self::assertSame(0, proc_close($process), (string) $errors);
+
+        $data = json_decode((string) $output, true, 512, JSON_THROW_ON_ERROR);
+        self::assertTrue($data['displayConnected']);
+        self::assertTrue($data['displayConnectedCached']);
+        self::assertSame($data['readsAfterFirst'], $data['readsAfterSecond']);
+        self::assertFalse($data['displayDisconnected']);
+        self::assertFalse($data['displayZero']);
+        self::assertTrue($data['doOther']);
+        self::assertFalse($data['doBadPaymos']);
+        self::assertFalse($data['doZeroPaymos']);
+        self::assertTrue($data['doGoodPaymos']);
+        self::assertSame(2, $data['messagesCount']);
+    }
+
+    #[TestWith([400, 'currency_not_supported'])]
+    #[TestWith([401, 'unauthorized'])]
+    #[TestWith([403, 'forbidden'])]
+    #[TestWith([404, 'project_not_found'])]
+    #[TestWith([422, 'unprocessable_entity'])]
+    public function testDefinitivePreCreation4xxMarksNewGenerationRejectedSoOrderIsNotBricked(int $status, string $code): void
+    {
+        [$payments, $fixture, $transport] = $this->scenario();
+        $transport->queue(new HttpResponse($status, json_encode([
+            'type' => 'https://paymos.io/docs/errors/codes#' . $code,
+            'title' => 'Error', 'status' => $status, 'detail' => 'Rejected before create.', 'code' => $code,
+        ], JSON_THROW_ON_ERROR), ['Content-Type' => 'application/problem+json']));
+
+        try {
+            $payments->start(42, 17);
+            self::fail('Expected API rejection.');
+        } catch (\Paymos\Exception\ApiException $error) {
+            self::assertSame($status, $error->statusCode());
+        }
+
+        self::assertSame('rejected', $fixture->attempts[1]['status']);
+        self::assertNull($fixture->attempts[1]['invoice_id']);
+
+        // Updating the order opens generation 2 cleanly instead of bricking in 'creating'.
+        $fixture->order['order_full_price'] = '15.00000';
+        $fixture->respond($transport, 'awaiting_client', 2);
+        self::assertSame('https://checkout.paymos.io/invoice/inv_fixture_2', $payments->start(42, 17));
+        self::assertCount(2, $fixture->attempts);
+    }
+
+    public function testConflict409AndRetryAfterTimeoutKeepAttemptUnresolvedInCreating(): void
+    {
+        [$payments, $fixture, $transport] = $this->scenario();
+        $transport->queue(new HttpResponse(409, json_encode([
+            'type' => 'https://paymos.io/docs/errors/codes#idempotency_conflict',
+            'title' => 'Conflict', 'status' => 409, 'detail' => 'Conflict.', 'code' => 'idempotency_conflict',
+        ], JSON_THROW_ON_ERROR), ['Content-Type' => 'application/problem+json']));
+
+        try {
+            $payments->start(42, 17);
+            self::fail('Expected 409 conflict.');
+        } catch (\Paymos\Exception\ApiException $error) {
+            self::assertSame(409, $error->statusCode());
+        }
+        self::assertSame('creating', $fixture->attempts[1]['status']);
+        $fixture->order['order_full_price'] = '15.00000';
+        $this->assertFailure('paymos_attempt_open', fn () => $payments->start(42, 17));
+
+        // A 401 on a retried generation after an earlier timeout must NOT mark the earlier attempt rejected.
+        [$retryPayments, $retryFixture, $retryTransport] = $this->scenario();
+        $retryTransport->queue(static function (): never {
+            throw new \RuntimeException('fixture timeout');
+        });
+        $this->assertFailure('fixture timeout', fn () => $retryPayments->start(42, 17));
+        $retryTransport->queue(new HttpResponse(401, json_encode([
+            'type' => 'https://paymos.io/docs/errors/codes#unauthorized',
+            'title' => 'Unauthorized', 'status' => 401, 'detail' => 'Bad key.', 'code' => 'unauthorized',
+        ], JSON_THROW_ON_ERROR), ['Content-Type' => 'application/problem+json']));
+        try {
+            $retryPayments->start(42, 17);
+            self::fail('Expected 401 on retry.');
+        } catch (\Paymos\Exception\ApiException $error) {
+            self::assertSame(401, $error->statusCode());
+        }
+        self::assertSame('creating', $retryFixture->attempts[1]['status']);
+    }
+
+    public function testUnauthenticatedWebhookReturnsUniform401WithoutInvoiceOrConnectionOracle(): void
+    {
+        [$payments, $fixture, $transport] = $this->scenario();
+        $fixture->respond($transport, 'awaiting_client');
+        $payments->start(42, 17);
+
+        $now = time();
+        $badSig = 't=' . $now . ',v1=' . str_repeat('0', 64);
+
+        // 1. Unknown invoice ID with invalid signature -> 401 (NOT 404).
+        $unknownRaw = json_encode([
+            'event_id' => 'evt_unknown', 'event_type' => 'invoice.paid', 'version' => 1, 'occurred_at' => $now,
+            'data' => ['invoice_id' => 'inv_does_not_exist', 'project_id' => 'prj_fixture', 'is_test' => true],
+        ], JSON_THROW_ON_ERROR);
+        self::assertSame(401, $payments->webhook($unknownRaw, $badSig, $now));
+
+        // 2. Existing invoice ID on connected method with invalid signature -> 401.
+        [$existingRaw] = $this->event($fixture, 'evt_existing_bad', 'paid');
+        self::assertSame(401, $payments->webhook($existingRaw, $badSig, $now));
+
+        // 3. Malformed JSON with invalid signature -> 401.
+        self::assertSame(401, $payments->webhook('{not-json', $badSig, $now));
+
+        // 4. Existing invoice ID when method is disconnected -> 401 (NOT 503).
+        $savedConnections = $fixture->connections;
+        $fixture->connections = [];
+        self::assertSame(401, $payments->webhook($existingRaw, $badSig, $now));
+        self::assertSame(401, $payments->webhook($unknownRaw, $badSig, $now));
+
+        // 5. Broken/moved credentials envelope -> 401 (NOT 503).
+        $fixture->connections = [17 => [
+            'method_id' => 17, 'mode' => 'sandbox', 'credentials_envelope' => 'corrupted',
+            'device_user_id' => null, 'device_expires_at' => null, 'device_poll_at' => null,
+        ]];
+        self::assertSame(401, $payments->webhook($existingRaw, $badSig, $now));
+
+        // 6. Authenticated request for an unknown invoice ID -> 404.
+        $fixture->connections = $savedConnections;
+        $validUnknownSig = 't=' . $now . ',v1=' . hash_hmac('sha256', $now . '.' . $unknownRaw, 'whsec_test_fixture');
+        self::assertSame(404, $payments->webhook($unknownRaw, $validUnknownSig, $now));
+
+        // 7. Second connected method with distinct webhook secret cannot authenticate method 17's invoice -> 401.
+        $otherEnvs = [];
+        foreach (['sandbox' => 'other_test', 'live' => 'other_live'] as $env => $prefix) {
+            $otherEnvs[$env] = [
+                'api_key' => "pk_{$prefix}_fixture", 'api_secret' => "sk_{$prefix}_fixture",
+                'project_id' => 'prj_other', 'webhook_secret' => "whsec_{$prefix}_fixture",
+            ];
+        }
+        $fixture->connections[19] = [
+            'method_id' => 19, 'mode' => 'sandbox',
+            'credentials_envelope' => AesGcmEnvelope::seal(
+                ['plugin' => 'hikashop', 'source_url' => PaymentDatabaseFixture::SITE, 'environments' => $otherEnvs],
+                PaymentDatabaseFixture::SECRET . "\n11111111-2222-4333-8444-555555555555",
+                'paymos-hikashop-v1:19:credentials'
+            ),
+            'device_user_id' => null, 'device_expires_at' => null, 'device_poll_at' => null,
+        ];
+        $crossMethodSig = 't=' . $now . ',v1=' . hash_hmac('sha256', $now . '.' . $existingRaw, 'whsec_other_test_fixture');
+        self::assertSame(401, $payments->webhook($existingRaw, $crossMethodSig, $now));
+    }
+
+    public function testManualReconcileRecoversNullInvoiceIdViaListPage(): void
+    {
+        // Case A: listPage returns unique exact paid invoice with payment_url -> binds and projects in 1 call.
+        [$payments, $fixture, $transport] = $this->scenario();
+        $transport->queue(static function (): never {
+            throw new \RuntimeException('fixture timeout');
+        });
+        $this->assertFailure('fixture timeout', fn () => $payments->start(42, 17));
+        self::assertNull($fixture->attempts[1]['invoice_id']);
+
+        $transport->queue(PaymentTransportFixture::response([
+            'items' => [$fixture->invoice('paid', 1)],
+            'next_cursor' => null,
+        ]));
+        self::assertSame('paid', $payments->reconcile(42, 17));
+        self::assertSame('inv_fixture_1', $fixture->attempts[1]['invoice_id']);
+        self::assertSame('confirmed', $fixture->order['order_status']);
+        self::assertCount(1, $fixture->effects);
+        self::assertSame(
+            'external_order_id=' . $fixture->attempts[1]['external_order_id'] . '&limit=2',
+            $transport->requests[1]['query']
+        );
+
+        // Case B: listPage omits payment_url -> falls back to GET /v1/invoices/{id}, binds and projects.
+        [$fallbackPayments, $fallbackFixture, $fallbackTransport] = $this->scenario();
+        $fallbackTransport->queue(static function (): never {
+            throw new \RuntimeException('fixture timeout');
+        });
+        $this->assertFailure('fixture timeout', fn () => $fallbackPayments->start(42, 17));
+        $summaryInvoice = $fallbackFixture->invoice('paid', 1);
+        unset($summaryInvoice['payment_url']);
+        $fallbackTransport->queue(PaymentTransportFixture::response(['items' => [$summaryInvoice], 'next_cursor' => null]));
+        $fallbackFixture->respond($fallbackTransport, 'paid', 1);
+        self::assertSame('paid', $fallbackPayments->reconcile(42, 17));
+        self::assertSame('inv_fixture_1', $fallbackFixture->attempts[1]['invoice_id']);
+        self::assertSame('confirmed', $fallbackFixture->order['order_status']);
+
+        // Case C: listPage returns 0 items or 2 items -> stays in 'review' with invoice_id NULL.
+        [$emptyPayments, $emptyFixture, $emptyTransport] = $this->scenario();
+        $emptyTransport->queue(static function (): never {
+            throw new \RuntimeException('fixture timeout');
+        });
+        $this->assertFailure('fixture timeout', fn () => $emptyPayments->start(42, 17));
+        $emptyTransport->queue(PaymentTransportFixture::response(['items' => [], 'next_cursor' => null]));
+        self::assertSame('review', $emptyPayments->reconcile(42, 17));
+        self::assertNull($emptyFixture->attempts[1]['invoice_id']);
+
+        $emptyTransport->queue(PaymentTransportFixture::response([
+            'items' => [$emptyFixture->invoice('paid', 1), array_replace($emptyFixture->invoice('paid', 1), ['invoice_id' => 'inv_fixture_dup'])],
+            'next_cursor' => null,
+        ]));
+        self::assertSame('review', $emptyPayments->reconcile(42, 17));
+        self::assertNull($emptyFixture->attempts[1]['invoice_id']);
+
+        // Case D: listPage returns mismatched project_id -> throws paymos_invoice_binding_conflict.
+        $emptyTransport->queue(PaymentTransportFixture::response([
+            'items' => [array_replace($emptyFixture->invoice('paid', 1), ['project_id' => 'prj_other'])],
+            'next_cursor' => null,
+        ]));
+        $this->assertFailure('paymos_invoice_binding_conflict', fn () => $emptyPayments->reconcile(42, 17));
+    }
+
+    public function testPaymosEndTemplateUsesDomContentLoadedWithoutHikashopReady(): void
+    {
+        $script = <<<'PHP'
+declare(strict_types=1);
+namespace Joomla\CMS\Language {
+    final class Text
+    {
+        public static function _(string $key): string { return $key; }
+    }
+}
+namespace Joomla\CMS {
+    final class Factory
+    {
+        public static array $inlineScripts = [];
+
+        public static function getApplication(): object
+        {
+            return new class {
+                public function getDocument(): object
+                {
+                    return new class {
+                        public function getWebAssetManager(): object
+                        {
+                            return new class {
+                                public function addInlineScript(string $js): void
+                                {
+                                    Factory::$inlineScripts[] = $js;
+                                }
+                            };
+                        }
+                    };
+                }
+            };
+        }
+    }
+}
+namespace {
+    define('_JEXEC', 1);
+    require_once $argv[1] . '/src/Payments.php';
+    $template = $argv[1] . '/paymos_end.php';
+    $host = new class {
+        public ?string $paymosPaymentUrl = 'https://checkout.paymos.io/invoice/inv_test_123';
+        public function render(string $file): string
+        {
+            ob_start();
+            require $file;
+            return (string) ob_get_clean();
+        }
+    };
+    $html = $host->render($template);
+    echo json_encode(['html' => $html, 'scripts' => \Joomla\CMS\Factory::$inlineScripts], JSON_THROW_ON_ERROR);
+}
+PHP;
+        $cmd = [PHP_BINARY];
+        $ini = php_ini_loaded_file();
+        if (is_string($ini) && $ini !== '') {
+            $cmd[] = '-c';
+            $cmd[] = $ini;
+        }
+        $cmd = array_merge($cmd, ['-d', 'display_errors=stderr', '-r', $script, dirname(__DIR__)]);
+        $process = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        self::assertIsResource($process);
+        fclose($pipes[0]);
+        $output = stream_get_contents($pipes[1]);
+        $errors = stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        self::assertSame(0, proc_close($process), (string) $errors);
+
+        $data = json_decode((string) $output, true, 512, JSON_THROW_ON_ERROR);
+        self::assertStringContainsString('href="https://checkout.paymos.io/invoice/inv_test_123"', $data['html']);
+        self::assertCount(1, $data['scripts']);
+        self::assertStringNotContainsString('window.hikashop', $data['scripts'][0]);
+        self::assertStringNotContainsString('hikashop.ready', $data['scripts'][0]);
+        self::assertStringContainsString('DOMContentLoaded', $data['scripts'][0]);
+        self::assertStringContainsString('document.readyState', $data['scripts'][0]);
+    }
+
+    public function testCustomCreatedAndConfirmedOrderStatusesFromHikashopConfig(): void
+    {
+        [$payments, $fixture, $transport] = $this->scenario();
+        $fixture->configRows = [
+            ['config_namekey' => 'order_created_status', 'config_value' => 'pending_custom'],
+            ['config_namekey' => 'order_confirmed_status', 'config_value' => 'paid_custom'],
+        ];
+        $fixture->order['order_status'] = 'pending_custom';
+
+        $fixture->respond($transport, 'awaiting_client');
+        self::assertSame('https://checkout.paymos.io/invoice/inv_fixture_1', $payments->start(42, 17));
+
+        $fixture->respond($transport, 'paid');
+        self::assertSame(200, $payments->webhook(...$this->event($fixture, 'evt_custom_paid', 'paid')));
+        self::assertSame('paid_custom', $fixture->order['order_status']);
+        self::assertCount(1, $fixture->effects);
+
+        // Replay remains idempotent with custom confirmed status.
+        $fixture->respond($transport, 'paid');
+        self::assertSame(200, $payments->webhook(...$this->event($fixture, 'evt_custom_paid_replay', 'paid')));
+        self::assertSame('paid_custom', $fixture->order['order_status']);
+        self::assertSame(1, $fixture->projections);
+    }
+
     private static function minorUnitError(): HttpResponse
     {
         return new HttpResponse(400, json_encode([
@@ -1114,6 +1688,11 @@ final class PaymentDatabaseFixture
     public array $orderProducts = [];
     public array $products = [];
     public array $queries = [];
+    public array $configRows = [];
+    public array $connections = [];
+    public array $methods = [
+        17 => ['payment_id' => 17, 'payment_type' => 'paymos', 'payment_published' => 1],
+    ];
     public array $order = [
         'order_id' => 42, 'order_payment_id' => '17', 'order_payment_method' => 'paymos',
         'order_status' => 'created', 'order_full_price' => '12.34000', 'order_currency_id' => 1,
@@ -1134,16 +1713,20 @@ final class PaymentDatabaseFixture
         $this->credentialEnvelope = AesGcmEnvelope::seal([
             'plugin' => 'hikashop', 'source_url' => self::SITE, 'environments' => $environments,
         ], self::SECRET . "\n" . self::INSTALLATION, 'paymos-hikashop-v1:17:credentials');
+        $this->connections[17] = [
+            'method_id' => 17, 'mode' => $this->mode, 'credentials_envelope' => $this->credentialEnvelope,
+            'device_user_id' => null, 'device_expires_at' => null, 'device_poll_at' => null,
+        ];
     }
 
-    public function project(int $orderId, string $marker): void
+    public function project(int $orderId, string $marker, string $status = 'confirmed'): void
     {
         TestCase::assertSame(42, $orderId);
         TestCase::assertNotNull($this->transaction);
         ++$this->projections;
-        $this->order['order_status'] = 'confirmed';
+        $this->order['order_status'] = $status;
         if (!$this->omitHistory) {
-            $this->history[] = $marker;
+            $this->history[] = ['status' => $status, 'marker' => $marker];
         }
     }
 
@@ -1194,10 +1777,7 @@ final class PaymentDatabaseFixture
                 $sql === 'COMMIT' => $this->commit(),
                 str_starts_with($sql, 'SELECT installation_id') => self::INSTALLATION,
                 preg_match('/\ASELECT (?:GET_LOCK|RELEASE_LOCK|IS_USED_LOCK)\(/', $sql) === 1 => 1,
-                str_contains($sql, 'hikashop_paymos_connection') => [
-                    'method_id' => 17, 'mode' => $this->mode, 'credentials_envelope' => $this->credentialEnvelope,
-                    'device_user_id' => null, 'device_expires_at' => null, 'device_poll_at' => null,
-                ],
+                str_contains($sql, 'hikashop_paymos_connection') => $this->connectionQuery($sql),
                 str_contains($sql, 'hikashop_paymos_attempt') => $this->attempt($sql),
                 str_contains($sql, 'hikashop_paymos_event') => $this->event($sql),
                 str_contains($sql, 'hikashop_paymos_effect') => $this->effect($sql),
@@ -1205,8 +1785,9 @@ final class PaymentDatabaseFixture
                 str_contains($sql, 'hikashop_order_product') => $this->orderProducts,
                 str_contains($sql, 'hikashop_product') => $this->productsQuery($sql),
                 str_contains($sql, 'hikashop_order') => $this->order,
-                str_contains($sql, 'hikashop_payment') => ['payment_id' => 17, 'payment_type' => 'paymos', 'payment_published' => 1],
+                str_contains($sql, 'hikashop_payment') => $this->methodQuery($sql),
                 str_contains($sql, 'hikashop_currency') => 'EUR',
+                str_contains($sql, 'hikashop_config') => $this->configRows,
                 str_contains($sql, 'hikashop_history') => $this->countHistory($sql),
                 default => throw new \LogicException('Unplanned database operation: ' . $sql),
             };
@@ -1334,10 +1915,48 @@ final class PaymentDatabaseFixture
         return $this->effects[$match[1]] ?? null;
     }
 
+    private function connectionQuery(string $sql): mixed
+    {
+        if (isset($this->connections[17])) {
+            $this->connections[17]['mode'] = $this->mode;
+        }
+        if (str_contains($sql, 'WHERE credentials_envelope IS NOT NULL')) {
+            $rows = [];
+            foreach ($this->connections as $id => $row) {
+                if (($row['credentials_envelope'] ?? null) !== null) {
+                    $rows[] = ['method_id' => $id];
+                }
+            }
+            return $rows;
+        }
+        if (preg_match('/WHERE method_id = (\d+)/', $sql, $match)) {
+            return $this->connections[(int) $match[1]] ?? null;
+        }
+        return null;
+    }
+
+    private function methodQuery(string $sql): ?array
+    {
+        if (preg_match('/WHERE payment_id = (\d+)/', $sql, $match)) {
+            return $this->methods[(int) $match[1]] ?? null;
+        }
+        return null;
+    }
+
     private function countHistory(string $sql): int
     {
         preg_match("/history_data = '([^']+)'/", $sql, $match);
-        return count(array_filter($this->history, static fn ($marker) => $marker === $match[1]));
+        $allowedStatuses = null;
+        if (preg_match("/history_new_status = '([^']+)'/", $sql, $sMatch)) {
+            $allowedStatuses = [$sMatch[1]];
+        } elseif (preg_match('/history_new_status IN \(([^)]+)\)/', $sql, $inMatch)) {
+            preg_match_all("/'([^']+)'/", $inMatch[1], $all);
+            $allowedStatuses = $all[1];
+        }
+        return count(array_filter($this->history, static function (array $entry) use ($match, $allowedStatuses): bool {
+            return $entry['marker'] === $match[1]
+                && ($allowedStatuses === null || in_array($entry['status'], $allowedStatuses, true));
+        }));
     }
 
     private function productsQuery(string $sql): array

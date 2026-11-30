@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS `#__hikashop_paymos_effect` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `#__hikashop_paymos_refund` (
+    `seq` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
     `operation_id` CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     `installation_id` CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     `request_token` VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
@@ -70,6 +71,7 @@ CREATE TABLE IF NOT EXISTS `#__hikashop_paymos_refund` (
     `next_due` BIGINT UNSIGNED NOT NULL,
     `poll_count` INT UNSIGNED NOT NULL DEFAULT 0,
     PRIMARY KEY (`operation_id`),
+    UNIQUE KEY `seq` (`seq`),
     UNIQUE KEY `request_token` (`installation_id`, `request_token`),
     UNIQUE KEY `external_order` (`external_order_id`),
     UNIQUE KEY `withdrawal` (`withdrawal_id`),

@@ -15,12 +15,19 @@ if (!Payments::trustedCheckoutUrl($url)) {
 }
 
 Factory::getApplication()->getDocument()->getWebAssetManager()->addInlineScript(<<<'JS'
-window.hikashop.ready(function () {
-    const pay = document.getElementById('hikashop-paymos-checkout-link');
-    if (pay) {
-        window.location.assign(pay.href);
+(function () {
+    const redirect = function () {
+        const pay = document.getElementById('hikashop-paymos-checkout-link');
+        if (pay && pay.href) {
+            window.location.assign(pay.href);
+        }
+    };
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', redirect, { once: true });
+    } else {
+        redirect();
     }
-});
+})();
 JS
 );
 

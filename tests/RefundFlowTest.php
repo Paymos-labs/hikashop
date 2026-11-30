@@ -482,6 +482,262 @@ final class RefundFlowTest extends TestCase
         self::assertCount(2, $fixture->posts);
     }
 
+    public function testCallbackDuringRecoverableReadUnavailableThrowsUnverifiedAndRetriesToCompletion(): void
+    {
+        [$adapter, $fixture] = $this->scenario();
+        $fixture->refundGetDenials = [404, 404];
+
+        $started = $this->submit($adapter, 'full');
+        self::assertSame('review', $started['status']);
+        self::assertSame('refund_read_unavailable', $fixture->payload()['review_reason']);
+        self::assertSame('wd_fixture', $fixture->payload()['candidate_withdrawal_id']);
+        self::assertSame(1, $fixture->payload()['read_retry_count']);
+
+        $fixture->refundStatus = 'completed';
+        $event = $fixture->event();
+        $this->reject('refund_callback_unverified', fn () => $adapter->callback($event, 'sandbox'));
+        self::assertSame(2, $fixture->payload()['read_retry_count']);
+        self::assertSame('confirmed', $fixture->orders[42]['order_status']);
+        self::assertSame(0, $fixture->nativeWrites);
+
+        $adapter->callback($event, 'sandbox');
+        self::assertSame('refunded', $fixture->orders[42]['order_status']);
+        self::assertSame('wd_fixture', $fixture->payload()['withdrawal_id']);
+        self::assertNull($fixture->payload()['review_reason']);
+        self::assertSame(1, $fixture->nativeWrites);
+        self::assertCount(1, $fixture->posts);
+    }
+
+    public function testCallbackStopsThrowingUnverifiedOnceMaxReadRetriesAreExhausted(): void
+    {
+        [$adapter, $fixture] = $this->scenario();
+        $fixture->refundGetDenials = array_fill(0, RefundCoordinator::MAX_READ_RETRIES, 404);
+
+        $this->submit($adapter, 'full');
+        self::assertSame(1, $fixture->payload()['read_retry_count']);
+
+        $event = $fixture->event();
+        for ($retry = 2; $retry < RefundCoordinator::MAX_READ_RETRIES; $retry++) {
+            $this->reject('refund_callback_unverified', fn () => $adapter->callback($event, 'sandbox'));
+            self::assertSame($retry, $fixture->payload()['read_retry_count']);
+        }
+
+        // The 6th failed read hits MAX_READ_RETRIES: permanent review is accepted without infinite 503 retries.
+        $adapter->callback($event, 'sandbox');
+        self::assertSame(RefundCoordinator::MAX_READ_RETRIES, $fixture->payload()['read_retry_count']);
+        self::assertSame('review', $fixture->payload()['cash_state']);
+        self::assertSame('refund_read_unavailable', $fixture->payload()['review_reason']);
+        self::assertSame('confirmed', $fixture->orders[42]['order_status']);
+        self::assertSame(0, $fixture->nativeWrites);
+    }
+
+    #[TestWith(['full', 'shipped'])]
+    #[TestWith(['full', 'delivered'])]
+    #[TestWith(['overpayment', 'shipped'])]
+    #[TestWith(['overpayment', 'delivered'])]
+    public function testOrderFulfillmentDuringInFlightRefundProjectsCleanlyWithoutNativeReview(string $mode, string $advancedStatus): void
+    {
+        [$adapter, $fixture] = $this->scenario($mode === 'overpayment' ? 'paid_over' : 'paid');
+        $pending = $this->submit($adapter, $mode);
+        self::assertSame('pending', $pending['status']);
+        self::assertArrayNotHasKey('order_status', $fixture->payload()['native_snapshot']);
+        self::assertSame('inv_fixture', $fixture->payload()['native_snapshot']['invoice_id']);
+        self::assertSame(17, $fixture->payload()['native_snapshot']['method_id']);
+
+        // Store fulfills the order while the Paymos refund is in flight.
+        $fixture->orders[42]['order_status'] = $advancedStatus;
+        $fixture->refundStatus = 'completed';
+        $adapter->callback($fixture->event(), 'sandbox');
+
+        self::assertSame('completed', $fixture->payload()['cash_state']);
+        self::assertSame('applied', $fixture->payload()['projection_state']);
+        self::assertNull($fixture->payload()['review_reason']);
+        self::assertSame($mode === 'full' ? 'refunded' : $advancedStatus, $fixture->orders[42]['order_status']);
+
+        $checked = $adapter->adminAction('reconcile', 17, 42, ['operation_id' => $pending['operation_id']]);
+        self::assertSame('completed', $checked['status']);
+        self::assertSame('applied', $fixture->payload()['projection_state']);
+    }
+
+    public function testDelayedOverpaymentCallbackAndReconcileAfterFullRefundDoNotCorruptIntoNativeReview(): void
+    {
+        [$adapter, $fixture] = $this->scenario('paid_over');
+        $overpayment = $this->submit($adapter, 'overpayment', self::TOKEN);
+        $fixture->refundStatus = 'completed';
+        $overpaymentEvent = $fixture->event();
+        $adapter->callback($overpaymentEvent, 'sandbox');
+        self::assertSame('confirmed', $fixture->orders[42]['order_status']);
+
+        $fixture->refundStatus = 'created';
+        $full = $this->submit($adapter, 'full', self::OTHER_TOKEN);
+        $fixture->refundStatus = 'completed';
+        $fullEvent = $fixture->event([
+            'withdrawal_id' => 'wd_fixture_2',
+            'external_order_id' => $fixture->posts[1]['external_order_id'],
+        ]);
+        $adapter->callback($fullEvent, 'sandbox');
+        self::assertSame('refunded', $fixture->orders[42]['order_status']);
+        self::assertSame(1, $fixture->nativeWrites);
+
+        // Delayed overpayment webhook and manual reconcile after full refund must both keep overpayment APPLIED.
+        $adapter->callback($overpaymentEvent, 'sandbox');
+        $reconciled = $adapter->adminAction('reconcile', 17, 42, ['operation_id' => $overpayment['operation_id']]);
+        self::assertSame(['status' => 'completed', 'operation_id' => $overpayment['operation_id']], $reconciled);
+        $storedOverpayment = json_decode($fixture->intents[$overpayment['operation_id']]['payload'], true, 64, JSON_THROW_ON_ERROR);
+        self::assertSame('completed', $storedOverpayment['cash_state']);
+        self::assertSame('applied', $storedOverpayment['projection_state']);
+        self::assertNull($storedOverpayment['review_reason']);
+        self::assertSame('refunded', $fixture->orders[42]['order_status']);
+        self::assertSame(1, $fixture->nativeWrites);
+    }
+
+    public function testNativeCurrencyScaleHandlesNullJsonFallbackDuplicatesAndJpy(): void
+    {
+        [$adapter, $fixture, $refunds] = $this->scenarioWithInternals();
+        $fixture->currencies = [
+            1 => ['currency_id' => 1, 'currency_code' => 'EUR', 'currency_published' => 1, 'currency_locale' => null],
+            2 => ['currency_id' => 2, 'currency_code' => 'USD', 'currency_published' => 1, 'currency_locale' => ''],
+            3 => ['currency_id' => 3, 'currency_code' => 'JPY', 'currency_published' => 1, 'currency_locale' => '{"int_frac_digits":0}'],
+            4 => ['currency_id' => 4, 'currency_code' => 'KWD', 'currency_published' => 1, 'currency_locale' => '{"frac_digits":3}'],
+            5 => ['currency_id' => 5, 'currency_code' => 'CHF', 'currency_published' => 1, 'currency_locale' => serialize(['int_frac_digits' => '', 'frac_digits' => '0'])],
+            6 => ['currency_id' => 6, 'currency_code' => 'GBP', 'currency_published' => 1, 'currency_locale' => serialize(['currency_symbol' => '£'])],
+            // Duplicate currency_code rows: unpublished id 7 (scale 4), published id 8 (scale 2), specific id 9 (scale 3).
+            7 => ['currency_id' => 7, 'currency_code' => 'DUP', 'currency_published' => 0, 'currency_locale' => '{"int_frac_digits":4}'],
+            8 => ['currency_id' => 8, 'currency_code' => 'DUP', 'currency_published' => 1, 'currency_locale' => '{"int_frac_digits":2}'],
+            9 => ['currency_id' => 9, 'currency_code' => 'DUP', 'currency_published' => 0, 'currency_locale' => '{"int_frac_digits":3}'],
+            10 => ['currency_id' => 10, 'currency_code' => 'BAD', 'currency_published' => 1, 'currency_locale' => '{"int_frac_digits":-1}'],
+            11 => ['currency_id' => 11, 'currency_code' => 'COR', 'currency_published' => 1, 'currency_locale' => 'not-json-or-serialized'],
+        ];
+
+        self::assertSame(2, $refunds->nativeCurrencyScale('EUR', 1));
+        self::assertSame(2, $refunds->nativeCurrencyScale('USD', 2));
+        self::assertSame(0, $refunds->nativeCurrencyScale('JPY', 3));
+        self::assertSame(3, $refunds->nativeCurrencyScale('KWD', 4));
+        self::assertSame(0, $refunds->nativeCurrencyScale('CHF', 5));
+        self::assertSame(2, $refunds->nativeCurrencyScale('GBP', 6));
+        self::assertSame(3, $refunds->nativeCurrencyScale('DUP', 9));
+        self::assertSame(2, $refunds->nativeCurrencyScale('DUP'));
+        $this->reject('refund_native_currency_unavailable', fn () => $refunds->nativeCurrencyScale('BAD', 10));
+        $this->reject('refund_native_currency_unavailable', fn () => $refunds->nativeCurrencyScale('COR', 11));
+        $this->reject('refund_native_currency_unavailable', fn () => $refunds->nativeCurrencyScale('ZZZ'));
+
+        // Verify full refund draft for zero-decimal JPY order.
+        $fixture->orders[42]['order_currency_id'] = 3;
+        $fixture->orders[42]['order_full_price'] = '1500.00000';
+        $fixture->setAttemptAmountAndCurrency('1500.00000', 'JPY');
+        $pending = $this->submit($adapter, 'full');
+        self::assertSame('pending', $pending['status']);
+        self::assertSame('1500', $fixture->payload()['full_draft']['amount_minor']);
+        self::assertSame(0, $fixture->payload()['full_draft']['currency_scale']);
+        self::assertSame('JPY', $fixture->payload()['full_draft']['currency']);
+    }
+
+    public function testReadOnlyPanelSkipsWriteLockAndInnodbCheckWhileMutatingPathsEnforceThem(): void
+    {
+        [$adapter, $fixture] = $this->scenario();
+        $fixture->queries = [];
+
+        $panel = $adapter->panel(17, 42);
+        self::assertTrue($panel['allow_full']);
+        $panelSql = implode("\n", $fixture->queries);
+        self::assertStringNotContainsString('GET_LOCK', $panelSql);
+        self::assertStringNotContainsString('RELEASE_LOCK', $panelSql);
+        self::assertStringNotContainsString('IS_USED_LOCK', $panelSql);
+        self::assertStringNotContainsString('information_schema.TABLES', $panelSql);
+
+        $fixture->queries = [];
+        $this->submit($adapter, 'full');
+        $submitSql = implode("\n", $fixture->queries);
+        self::assertStringContainsString('GET_LOCK(', $submitSql);
+        self::assertStringContainsString(', 5)', $submitSql);
+        self::assertStringContainsString('RELEASE_LOCK(', $submitSql);
+        self::assertStringContainsString('information_schema.TABLES', $submitSql);
+    }
+
+    public function testPanelPrefersActiveAndReviewRefundsOverSameSecondFailedRefundAndOrdersBySeq(): void
+    {
+        [$adapter, $fixture, $refunds, , , $store] = $this->scenarioWithInternals();
+        $timestamp = $fixture->now->getTimestamp();
+        $failedOpId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+        $pendingOpId = '00000000-0000-4000-8000-000000000001';
+
+        $makePayload = static fn (string $opId, string $token, string $cashState, string $projState, ?string $reason): string => json_encode([
+            'operation_id' => $opId,
+            'installation_id' => $store->installationId(),
+            'request_token' => $token,
+            'platform' => 'hikashop',
+            'native_payment_key' => 'hikashop:42',
+            'method_id' => 17,
+            'native_snapshot' => ['amount_decimal' => '12.34', 'currency' => 'EUR', 'invoice_id' => 'inv_fixture', 'method_id' => 17],
+            'invoice_id' => 'inv_fixture',
+            'project_id' => 'prj_fixture',
+            'environment' => 'sandbox',
+            'mode' => RefundStates::OVERPAYMENT,
+            'full_draft' => null,
+            'external_order_id' => 'pmrf:hikashop:' . $store->installationId() . ':' . $opId,
+            'withdrawal_id' => null,
+            'cash_state' => $cashState,
+            'projection_state' => $projState,
+            'review_reason' => $reason,
+            'created_at' => $timestamp,
+        ], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+
+        $fixture->intents[$failedOpId] = [
+            'seq' => 1, 'operation_id' => $failedOpId, 'installation_id' => $store->installationId(),
+            'request_token' => 'failed-token-00000001', 'payment_key' => 'hikashop:42',
+            'external_order_id' => 'pmrf:hikashop:' . $store->installationId() . ':' . $failedOpId,
+            'withdrawal_id' => null, 'order_id' => 42, 'method_id' => 17, 'invoice_id' => 'inv_fixture',
+            'payload' => $makePayload($failedOpId, 'failed-token-00000001', RefundStates::FAILED, RefundStates::PROJECTION_NONE, 'refund_window_expired'),
+            'created_at' => $timestamp, 'next_due' => $timestamp, 'poll_count' => 1,
+        ];
+        $fixture->intents[$pendingOpId] = [
+            'seq' => 2, 'operation_id' => $pendingOpId, 'installation_id' => $store->installationId(),
+            'request_token' => 'pending-token-0000002', 'payment_key' => 'hikashop:42',
+            'external_order_id' => 'pmrf:hikashop:' . $store->installationId() . ':' . $pendingOpId,
+            'withdrawal_id' => null, 'order_id' => 42, 'method_id' => 17, 'invoice_id' => 'inv_fixture',
+            'payload' => $makePayload($pendingOpId, 'pending-token-0000002', RefundStates::PROCESSING, RefundStates::PROJECTION_PENDING, null),
+            'created_at' => $timestamp, 'next_due' => $timestamp, 'poll_count' => 0,
+        ];
+
+        $fixture->queries = [];
+        $panel = $adapter->panel(17, 42);
+        self::assertSame($pendingOpId, $panel['operation_id']);
+        self::assertSame('pending', $panel['status']);
+        self::assertStringContainsString('ORDER BY created_at DESC, seq DESC, operation_id DESC', implode("\n", $fixture->queries));
+
+        // Even if the failed row somehow had a higher seq, active non-terminal pending still wins over failed.
+        $fixture->intents[$failedOpId]['seq'] = 99;
+        $panel = $adapter->panel(17, 42);
+        self::assertSame($pendingOpId, $panel['operation_id']);
+        self::assertSame('pending', $panel['status']);
+    }
+
+    public function testCustomConfirmedOrderStatusWorksAcrossRefundPanelSubmitAndInspect(): void
+    {
+        [$adapter, $fixture] = $this->scenario('paid_over');
+        $fixture->configRows[] = ['config_namekey' => 'order_confirmed_status', 'config_value' => 'paid_custom'];
+        $fixture->orders[42]['order_status'] = 'paid_custom';
+
+        $panel = $adapter->panel(17, 42);
+        self::assertTrue($panel['allow_full']);
+        self::assertTrue($panel['allow_overpayment']);
+
+        $over = $this->submit($adapter, 'overpayment', self::TOKEN);
+        $fixture->refundStatus = 'completed';
+        $adapter->callback($fixture->event(), 'sandbox');
+        self::assertSame('paid_custom', $fixture->orders[42]['order_status']);
+        self::assertSame('completed', $adapter->adminAction('reconcile', 17, 42, ['operation_id' => $over['operation_id']])['status']);
+
+        $fixture->refundStatus = 'created';
+        $this->submit($adapter, 'full', self::OTHER_TOKEN);
+        $fixture->refundStatus = 'completed';
+        $adapter->callback($fixture->event([
+            'withdrawal_id' => 'wd_fixture_2',
+            'external_order_id' => $fixture->posts[1]['external_order_id'],
+        ]), 'sandbox');
+        self::assertSame('refunded', $fixture->orders[42]['order_status']);
+    }
+
     private function scenario(string $invoiceStatus = 'paid'): array
     {
         [$adapter, $fixture] = $this->scenarioWithInternals($invoiceStatus);
@@ -579,6 +835,14 @@ final class RefundFlowFixture implements TransportInterface
     public ?HttpResponse $invoiceResponse = null;
     public ?array $refundSummary = null;
 
+    public array $queries = [];
+    public array $configRows = [
+        ['config_namekey' => 'cancelled_order_status', 'config_value' => 'cancelled,refunded'],
+    ];
+    public array $currencies = [
+        1 => ['currency_id' => 1, 'currency_code' => 'EUR', 'currency_published' => 1, 'currency_locale' => null],
+    ];
+    private int $nextSeq = 0;
     private ?array $transaction = null;
     private string $credentials;
     private array $attempt;
@@ -600,7 +864,14 @@ final class RefundFlowFixture implements TransportInterface
         ];
         $this->paymentMarker = 'paymos:paid:' . hash('sha256', self::INVOICE);
         $this->history(42, 'confirmed', ['notified' => 0, 'amount' => '', 'data' => $this->paymentMarker, 'type' => 'payment']);
+        $this->currencies[1]['currency_locale'] = serialize(['int_frac_digits' => 2]);
         $this->setRefundsEnabled(true);
+    }
+
+    public function setAttemptAmountAndCurrency(string $amount, string $currency): void
+    {
+        $this->attempt['amount'] = $amount;
+        $this->attempt['currency'] = $currency;
     }
 
     public function setRefundsEnabled(bool $enabled): void
@@ -715,7 +986,7 @@ final class RefundFlowFixture implements TransportInterface
             }
             $invoice = ['invoice_id' => self::INVOICE, 'project_id' => $this->invoiceProject,
                 'is_test' => true, 'is_final' => true, 'status' => $this->invoiceStatus,
-                'order' => ['external_id' => self::INVOICE_ORDER, 'amount' => '12.34', 'currency' => 'EUR'],
+                'order' => ['external_id' => self::INVOICE_ORDER, 'amount' => rtrim(rtrim($this->attempt['amount'], '0'), '.'), 'currency' => $this->attempt['currency']],
                 'payment' => ['currency' => 'USDT', 'network' => 'TRON', 'chain_id' => 728126428,
                     'expected' => '7.5', 'paid' => $this->invoiceStatus === 'paid_over' ? '8.6' : '7.5', 'remaining' => '0']];
             if ($this->refundSummary !== null) {
@@ -731,6 +1002,7 @@ final class RefundFlowFixture implements TransportInterface
     public function query(): mixed
     {
         $sql = $this->sql;
+        $this->queries[] = $sql;
         $this->monitor?->startQuery($sql);
         $this->affected = 0;
         try {
@@ -753,16 +1025,32 @@ final class RefundFlowFixture implements TransportInterface
                 str_contains($sql, 'hikashop_orderstatus') => 1,
                 str_contains($sql, 'hikashop_order') => $this->orders[(int) self::field($sql, 'order_id')] ?? null,
                 str_contains($sql, 'hikashop_payment') => ['payment_id' => 17, 'payment_type' => 'paymos', 'payment_published' => 1],
-                str_starts_with($sql, 'SELECT currency_code') => 'EUR',
-                str_starts_with($sql, 'SELECT currency_locale') => serialize(['int_frac_digits' => 2]),
-                str_contains($sql, 'hikashop_config') => [
-                    ['config_namekey' => 'cancelled_order_status', 'config_value' => 'cancelled,refunded'],
-                ],
+                str_contains($sql, 'hikashop_currency') => $this->currencyQuery($sql),
+                str_contains($sql, 'hikashop_config') => $this->configRows,
                 default => throw new \LogicException('Unexpected database query: ' . $sql),
             };
         } finally {
             $this->monitor?->stopQuery();
         }
+    }
+
+    private function currencyQuery(string $sql): mixed
+    {
+        if (str_starts_with($sql, 'SELECT currency_code FROM')) {
+            $id = (int) self::field($sql, 'currency_id');
+            return $this->currencies[$id]['currency_code'] ?? null;
+        }
+        if (preg_match('/WHERE currency_id = (\d+)/', $sql, $match)) {
+            return $this->currencies[(int) $match[1]] ?? null;
+        }
+        $code = self::field($sql, 'currency_code');
+        $publishedOnly = str_contains($sql, 'currency_published = 1');
+        $matches = array_values(array_filter($this->currencies, static function (array $row) use ($code, $publishedOnly): bool {
+            return strcasecmp((string) $row['currency_code'], (string) $code) === 0
+                && (!$publishedOnly || (int) ($row['currency_published'] ?? 0) === 1);
+        }));
+        usort($matches, static fn (array $a, array $b): int => ($a['currency_id'] ?? 0) <=> ($b['currency_id'] ?? 0));
+        return $matches[0] ?? null;
     }
 
     private function begin(): bool
@@ -805,7 +1093,7 @@ final class RefundFlowFixture implements TransportInterface
     private function intentQuery(string $sql): mixed
     {
         if (str_starts_with($sql, 'INSERT')) {
-            $row = self::fields($sql) + ['withdrawal_id' => null, 'poll_count' => 0];
+            $row = self::fields($sql) + ['seq' => ++$this->nextSeq, 'withdrawal_id' => null, 'poll_count' => 0];
             $this->intents[$row['operation_id']] = $row;
             return true;
         }
@@ -827,6 +1115,13 @@ final class RefundFlowFixture implements TransportInterface
                 ++$this->affected;
             }
             return true;
+        }
+
+        if (str_contains($sql, 'ORDER BY created_at DESC, seq DESC, operation_id DESC')) {
+            usort($rows, static fn (array $a, array $b): int =>
+                [(int) ($b['created_at'] ?? 0), (int) ($b['seq'] ?? 0), (string) ($b['operation_id'] ?? '')]
+                <=> [(int) ($a['created_at'] ?? 0), (int) ($a['seq'] ?? 0), (string) ($a['operation_id'] ?? '')]
+            );
         }
 
         return str_contains($sql, ' LIMIT ') || str_starts_with($sql, 'SELECT poll_count') ? ($rows[0] ?? null) : $rows;

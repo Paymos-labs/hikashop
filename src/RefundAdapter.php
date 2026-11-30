@@ -89,14 +89,23 @@ final class RefundAdapter implements NativeRefundProjectorInterface
 
         $paymentKey = RefundStore::paymentKey($orderId);
         $last = null;
+        $lastPriority = -1;
         foreach ($this->refunds->forPayment($paymentKey) as $previous) {
             if ($previous->toArray()['method_id'] !== $methodId) {
                 continue;
             }
-            $last ??= $previous;
-            if ($this->displayStatus($previous) === 'review') {
+            $status = $this->displayStatus($previous);
+            $priority = match ($status) {
+                'review' => 3,
+                'pending' => 2,
+                default => 1,
+            };
+            if ($priority > $lastPriority) {
                 $last = $previous;
-                break;
+                $lastPriority = $priority;
+                if ($priority === 3) {
+                    break;
+                }
             }
         }
         $attempt = $this->store->currentAttempt($orderId);
@@ -112,18 +121,18 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         }
 
         try {
-            return $this->refunds->withPaymentLock($paymentKey, function () use ($methodId, $orderId, $paymentKey, $options): array {
-                $this->refunds->assertNewActionAllowed($paymentKey);
-                $snapshot = $this->nativeSnapshot($methodId, $orderId);
-                $keys = $this->connect->credentials($methodId)[$snapshot['attempt']['environment']] ?? [];
-                if ($this->supportsNewRefunds($keys) && $keys['project_id'] === $snapshot['attempt']['project_id']) {
-                    $options['allow_full'] = $this->refunds->nativeRefundStatusAvailable();
-                    $options['allow_overpayment'] = $snapshot['attempt']['status'] === 'paid_over'
-                        && !$this->hasCompletedOverpayment($paymentKey);
-                }
-
+            if (!$this->refunds->isNewActionAllowed($paymentKey)) {
                 return $options;
-            });
+            }
+            $snapshot = $this->nativeSnapshot($methodId, $orderId, false, false);
+            $keys = $this->connect->credentials($methodId)[$snapshot['attempt']['environment']] ?? [];
+            if ($this->supportsNewRefunds($keys) && $keys['project_id'] === $snapshot['attempt']['project_id']) {
+                $options['allow_full'] = $this->refunds->nativeRefundStatusAvailable();
+                $options['allow_overpayment'] = $snapshot['attempt']['status'] === 'paid_over'
+                    && !$this->hasCompletedOverpayment($paymentKey);
+            }
+
+            return $options;
         } catch (\Throwable) {
             return $options;
         }
@@ -197,9 +206,16 @@ final class RefundAdapter implements NativeRefundProjectorInterface
 
             $previousWrites = $this->refunds->observationWrites();
             $checked = $this->reconcile($intent);
-            // Cached pending evidence cannot acknowledge a later callback if its reverse read failed.
-            if ($this->refunds->observationWrites() === $previousWrites && !in_array($checked->cashState(),
-                [RefundStates::FAILED, RefundStates::CANCELLED, RefundStates::REVIEW], true)) {
+            $recoverableReadUnavailable = $checked->cashState() === RefundStates::REVIEW
+                && ($checked->toArray()['review_reason'] ?? null) === 'refund_read_unavailable'
+                && (($checked->candidateWithdrawalId() !== null
+                    && $checked->readRetryCount() < RefundCoordinator::MAX_READ_RETRIES)
+                    || $checked->withdrawalId() !== null);
+            // Cached pending evidence or a recoverable read-unavailable review cannot acknowledge
+            // a later callback when its reverse read did not advance the verified observation.
+            if ($this->refunds->observationWrites() === $previousWrites
+                && ($recoverableReadUnavailable || !in_array($checked->cashState(),
+                    [RefundStates::FAILED, RefundStates::CANCELLED, RefundStates::REVIEW], true))) {
                 throw new \RuntimeException('refund_callback_unverified');
             }
         });
@@ -328,11 +344,13 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             }
 
             $refund = $intent->observation();
-            $status = $intent->mode() === RefundStates::FULL ? self::REFUNDED_STATUS : $intent->toArray()['native_snapshot']['order_status'];
+            $paidStatuses = $this->paidNativeStatuses();
+            $expectedHistoryStatuses = $intent->mode() === RefundStates::FULL ? [self::REFUNDED_STATUS] : $paidStatuses;
             $statusMatches = $intent->mode() === RefundStates::FULL
-                ? $order['order_status'] === $status : in_array($order['order_status'], self::PAID_NATIVE, true);
+                ? $order['order_status'] === self::REFUNDED_STATUS
+                : in_array($order['order_status'], [...$paidStatuses, self::REFUNDED_STATUS], true);
             if (!$statusMatches || $refund === null || count($histories) !== 1
-                || !$this->matchesHistory($histories[0], $orderId, $status, $marker, $this->historyAmount($intent, $refund))
+                || !$this->matchesHistory($histories[0], $orderId, $expectedHistoryStatuses, $marker, $this->historyAmount($intent, $refund))
                 || (int) $row['order_id'] !== $orderId || (int) $row['history_id'] !== (int) $histories[0]['history_id']
                 || $row['marker'] !== $marker) {
                 return $this->ambiguous($intent, 'refund_native_marker_conflict');
@@ -392,24 +410,27 @@ final class RefundAdapter implements NativeRefundProjectorInterface
     {
         $this->boundAttempt($intent);
         $snapshot = $this->nativeSnapshot($intent->toArray()['method_id'], RefundStore::orderId($intent->paymentKey()), $forUpdate);
-        if ($snapshot['attempt']['invoice_id'] !== $intent->invoiceId() || $this->nativePin($snapshot) !== $intent->toArray()['native_snapshot']
+        if ($snapshot['attempt']['invoice_id'] !== $intent->invoiceId()
+            || !$this->matchesPin($this->nativePin($snapshot), $intent->toArray()['native_snapshot'])
             || ($intent->mode() === RefundStates::FULL
-                && (!$this->refunds->nativeRefundStatusAvailable() || $this->draft($snapshot) !== $intent->fullDraft()))) {
+                && (!$this->refunds->nativeRefundStatusAvailable() || !$this->matchesDraft($this->draft($snapshot), $intent->fullDraft())))) {
             throw new \RuntimeException('refund_native_draft_changed');
         }
 
         return $snapshot;
     }
 
-    private function nativeSnapshot(int $methodId, int $orderId, bool $forUpdate = false): array
+    private function nativeSnapshot(int $methodId, int $orderId, bool $forUpdate = false, bool $requireWriteGuards = true): array
     {
-        $this->store->assertOrderLock($orderId);
-        $this->refunds->assertTransactionalTables();
+        if ($requireWriteGuards) {
+            $this->store->assertOrderLock($orderId);
+            $this->refunds->assertTransactionalTables();
+        }
         $order = $this->store->nativeOrder($orderId, $forUpdate);
         $attempt = $this->store->currentAttempt($orderId);
         if ($order === null || $attempt === null || $attempt['invoice_id'] === null
             || $order['method_id'] !== $methodId || $attempt['method_id'] !== $methodId
-            || $this->store->nativeMethod($methodId) === null || !in_array($order['order_status'], self::PAID_NATIVE, true)
+            || $this->store->nativeMethod($methodId) === null || !in_array($order['order_status'], $this->paidNativeStatuses(), true)
             || !in_array($attempt['status'], self::PAID_INVOICE, true) || $attempt['review_reason'] !== null
             || !AmountGuard::amountsEqual($order['amount'], $attempt['amount']) || $order['currency'] !== $attempt['currency']) {
             throw new \RuntimeException('refund_native_payment_changed');
@@ -426,13 +447,47 @@ final class RefundAdapter implements NativeRefundProjectorInterface
     private function nativePin(array $snapshot): array
     {
         $order = $snapshot['order'];
-        return ['amount_decimal' => $order['amount'], 'currency' => $order['currency'], 'order_status' => $order['order_status']];
+        $attempt = $snapshot['attempt'];
+        return [
+            'amount_decimal' => $order['amount'],
+            'currency' => $order['currency'],
+            'invoice_id' => $attempt['invoice_id'],
+            'method_id' => $attempt['method_id'],
+        ];
+    }
+
+    private function matchesPin(array $currentPin, array $storedPin): bool
+    {
+        unset($storedPin['order_status']);
+        if (!array_key_exists('invoice_id', $storedPin) && !array_key_exists('method_id', $storedPin)) {
+            unset($currentPin['invoice_id'], $currentPin['method_id']);
+        }
+        return $currentPin === $storedPin;
+    }
+
+    private function matchesDraft(array $currentDraft, ?array $storedDraft): bool
+    {
+        if ($storedDraft === null) {
+            return false;
+        }
+        unset($storedDraft['order_status']);
+        if (!array_key_exists('invoice_id', $storedDraft) && !array_key_exists('method_id', $storedDraft)) {
+            unset($currentDraft['invoice_id'], $currentDraft['method_id']);
+        }
+        return $currentDraft === $storedDraft;
+    }
+
+    /** @return list<string> */
+    private function paidNativeStatuses(): array
+    {
+        $confirmed = $this->store->orderStatusConfig()['confirmed'];
+        return array_values(array_unique([$confirmed, ...self::PAID_NATIVE]));
     }
 
     private function draft(array $snapshot): array
     {
         $pin = $this->nativePin($snapshot);
-        $scale = $this->refunds->nativeCurrencyScale($pin['currency']);
+        $scale = $this->refunds->nativeCurrencyScale($pin['currency'], $snapshot['order']['currency_id'] ?? null);
         [$whole, $fraction] = array_pad(explode('.', $pin['amount_decimal'], 2), 2, '');
         $minor = ltrim($whole . str_pad($fraction, $scale, '0'), '0');
         if (strlen($fraction) > $scale || !preg_match('/\A[1-9][0-9]*\z/', $minor)) {
@@ -540,10 +595,12 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         return $refund->principalDecimal() . ' ' . $refund->currency() . '/' . $refund->network();
     }
 
-    private function matchesHistory(array $history, int $orderId, string $status, string $marker, string $amount): bool
+    /** @param string|list<string> $expectedStatuses */
+    private function matchesHistory(array $history, int $orderId, string|array $expectedStatuses, string $marker, string $amount): bool
     {
+        $allowed = is_array($expectedStatuses) ? $expectedStatuses : [$expectedStatuses];
         return (int) $history['history_id'] > 0 && (int) $history['history_order_id'] === $orderId
-            && $history['history_new_status'] === $status && (int) $history['history_notified'] === 0
+            && in_array($history['history_new_status'], $allowed, true) && (int) $history['history_notified'] === 0
             && $history['history_amount'] === $amount && $history['history_data'] === $marker
             && $history['history_type'] === 'payment' && $history['history_payment_method'] === 'paymos';
     }

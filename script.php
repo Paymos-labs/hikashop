@@ -33,16 +33,15 @@ final class PlgHikashoppaymentPaymosInstallerScript
         if (PHP_VERSION_ID < 80300 || !extension_loaded('curl') || !extension_loaded('openssl')) {
             return $this->reject('Paymos for HikaShop requires PHP 8.3 or later with cURL and OpenSSL.');
         }
-        if (!preg_match('/\A(?:5\.4|6\.2)\.\d+\z/', JVERSION)) {
-            return $this->reject('Paymos for HikaShop requires Joomla 5.4 or 6.2.');
+        if (!self::isSupportedJoomlaVersion((string) JVERSION)) {
+            return $this->reject('Paymos for HikaShop requires Joomla 5.x or 6.x.');
         }
 
         try {
             $manifest = Installer::parseXMLInstallFile(JPATH_ADMINISTRATOR . '/components/com_hikashop/hikashop.xml');
-            $version = $manifest['version'] ?? '';
-            if (!ComponentHelper::isEnabled('com_hikashop') || !preg_match('/\A6\.8\.\d+\z/', $version)
-                || version_compare($version, '6.8.1', '<')) {
-                return $this->reject('Install and enable HikaShop 6.8.1 or a later release in the 6.8 series.');
+            $version = is_array($manifest) && is_string($manifest['version'] ?? null) ? $manifest['version'] : '';
+            if (!ComponentHelper::isEnabled('com_hikashop') || !self::isSupportedHikaShopVersion($version)) {
+                return $this->reject('Install and enable HikaShop 5.x or 6.x.');
             }
 
             $db = Factory::getContainer()->get(DatabaseInterface::class);
@@ -65,10 +64,11 @@ final class PlgHikashoppaymentPaymosInstallerScript
         }
 
         // Joomla copies the new files before postflight and ignores its false result. Migrate here, so an
-        // update that cannot add the column is refused while the previous version still runs.
+        // update that cannot add required columns is refused while the previous version still runs.
         if ($type === 'update') {
             try {
-                $migrated = self::ensureAttemptProductsColumn(Factory::getContainer()->get(DatabaseInterface::class));
+                $db = Factory::getContainer()->get(DatabaseInterface::class);
+                $migrated = self::ensureAttemptProductsColumn($db) && self::ensureRefundSeqColumn($db);
             } catch (Throwable) {
                 $migrated = false;
             }
@@ -88,11 +88,85 @@ final class PlgHikashoppaymentPaymosInstallerScript
 
         try {
             $db = Factory::getContainer()->get(DatabaseInterface::class);
-            if (!self::ensureAttemptProductsColumn($db)) {
+            if ($type === 'discover_install'
+                || !self::tableExists($db, 'hikashop_paymos_attempt')
+                || !self::tableExists($db, 'hikashop_paymos_refund')) {
+                if (!self::executeInstallSql($db, __DIR__ . '/sql/install.mysql.utf8.sql')) {
+                    return $this->reject('Paymos for HikaShop could not create its database tables.');
+                }
+            }
+            if (!self::ensureAttemptProductsColumn($db) || !self::ensureRefundSeqColumn($db)) {
                 return $this->reject('Paymos for HikaShop could not update the payment attempt table.');
             }
         } catch (Throwable) {
             return $this->reject('Paymos for HikaShop could not update the payment attempt table.');
+        }
+
+        return true;
+    }
+
+    public function uninstall($parent): bool
+    {
+        try {
+            $db = Factory::getContainer()->get(DatabaseInterface::class);
+            $table = $db->quoteName('#__hikashop_payment');
+            $db->setQuery("UPDATE $table SET payment_published = 0 WHERE payment_type = 'paymos'")->execute();
+        } catch (Throwable) {
+            // Best-effort cleanup so uninstalling never fails if HikaShop tables are already absent.
+        }
+
+        return true;
+    }
+
+    public static function isSupportedJoomlaVersion(string $version): bool
+    {
+        $trimmed = trim($version);
+        return preg_match('/\A\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?\z/', $trimmed) === 1
+            && version_compare($trimmed, '5.0.0', '>=')
+            && version_compare($trimmed, '7.0.0-dev', '<');
+    }
+
+    public static function isSupportedHikaShopVersion(string $version): bool
+    {
+        $trimmed = trim($version);
+        return preg_match('/\A\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?\z/', $trimmed) === 1
+            && version_compare($trimmed, '5.0.0', '>=')
+            && version_compare($trimmed, '7.0.0-dev', '<');
+    }
+
+    public static function tableExists(DatabaseInterface $db, string $tableWithoutPrefix): bool
+    {
+        $tableName = $db->getPrefix() . $tableWithoutPrefix;
+        return (int) $db->setQuery(
+            'SELECT COUNT(*) FROM information_schema.TABLES'
+            . ' WHERE TABLE_SCHEMA = DATABASE()'
+            . ' AND TABLE_NAME = ' . $db->quote($tableName)
+        )->loadResult() > 0;
+    }
+
+    public static function executeInstallSql(DatabaseInterface $db, string $sqlPath): bool
+    {
+        if (!is_file($sqlPath)) {
+            return false;
+        }
+        $sql = file_get_contents($sqlPath);
+        if (!is_string($sql) || trim($sql) === '') {
+            return false;
+        }
+        $queries = is_callable([$db, 'splitSql'])
+            ? $db->splitSql($sql)
+            : preg_split('/;\s*(?:\r?\n|\z)/', $sql);
+        if (!is_array($queries)) {
+            return false;
+        }
+        foreach ($queries as $query) {
+            $trimmed = trim((string) $query);
+            if ($trimmed === '') {
+                continue;
+            }
+            if ($db->setQuery($trimmed)->execute() === false) {
+                return false;
+            }
         }
 
         return true;
@@ -114,6 +188,26 @@ final class PlgHikashoppaymentPaymosInstallerScript
         $table = $db->quoteName('#__hikashop_paymos_attempt');
         $column = $db->quoteName('products_json');
         return $db->setQuery("ALTER TABLE $table ADD COLUMN $column LONGTEXT NULL")->execute() !== false;
+    }
+
+    public static function ensureRefundSeqColumn(DatabaseInterface $db): bool
+    {
+        $tableName = $db->getPrefix() . 'hikashop_paymos_refund';
+        $exists = (int) $db->setQuery(
+            'SELECT COUNT(*) FROM information_schema.COLUMNS'
+            . ' WHERE TABLE_SCHEMA = DATABASE()'
+            . ' AND TABLE_NAME = ' . $db->quote($tableName)
+            . " AND COLUMN_NAME = 'seq'"
+        )->loadResult();
+        if ($exists > 0) {
+            return true;
+        }
+
+        $table = $db->quoteName('#__hikashop_paymos_refund');
+        $column = $db->quoteName('seq');
+        return $db->setQuery(
+            "ALTER TABLE $table ADD COLUMN $column BIGINT UNSIGNED NOT NULL AUTO_INCREMENT FIRST, ADD UNIQUE KEY $column ($column)"
+        )->execute() !== false;
     }
 
     private function reject(string $message): bool

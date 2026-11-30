@@ -151,18 +151,27 @@ final class RefundStore implements RefundIntentStoreInterface, RefundCandidateSt
         });
     }
 
+    public function isNewActionAllowed(string $paymentKey): bool
+    {
+        foreach ($this->forPayment($paymentKey) as $intent) {
+            if (!in_array($intent->cashState(), self::TERMINAL, true) || $intent->projectionState() === RefundStates::NATIVE_REVIEW
+                || ($intent->cashState() === RefundStates::COMPLETED
+                    && ($intent->mode() === RefundStates::FULL || $intent->projectionState() !== RefundStates::PROJECTION_APPLIED))) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     public function assertNewActionAllowed(string $paymentKey): void
     {
         if ($this->lockedOrder !== self::orderId($paymentKey)) {
             throw new \RuntimeException('refund_payment_lock_required');
         }
         $this->store->assertOrderLock($this->lockedOrder);
-        foreach ($this->forPayment($paymentKey) as $intent) {
-            if (!in_array($intent->cashState(), self::TERMINAL, true) || $intent->projectionState() === RefundStates::NATIVE_REVIEW
-                || ($intent->cashState() === RefundStates::COMPLETED
-                    && ($intent->mode() === RefundStates::FULL || $intent->projectionState() !== RefundStates::PROJECTION_APPLIED))) {
-                throw new \RuntimeException('refund_payment_unresolved_or_refunded');
-            }
+        if (!$this->isNewActionAllowed($paymentKey)) {
+            throw new \RuntimeException('refund_payment_unresolved_or_refunded');
         }
     }
 
@@ -191,7 +200,7 @@ final class RefundStore implements RefundIntentStoreInterface, RefundCandidateSt
     {
         $table = $this->table(Store::REFUNDS);
         return array_map(fn (array $row): RefundIntent => $this->intent($row),
-            $this->rows("SELECT * FROM $table WHERE payment_key = " . $this->q($key) . ' ORDER BY created_at DESC, operation_id DESC'));
+            $this->rows("SELECT * FROM $table WHERE payment_key = " . $this->q($key) . ' ORDER BY created_at DESC, seq DESC, operation_id DESC'));
     }
 
     public function bindWithdrawal(string $operationId, string $id): string
@@ -407,18 +416,58 @@ final class RefundStore implements RefundIntentStoreInterface, RefundCandidateSt
         }
     }
 
-    public function nativeCurrencyScale(string $currency): int
+    public function nativeCurrencyScale(string $currency, ?int $currencyId = null): int
     {
         $table = $this->table('#__hikashop_currency');
-        $raw = $this->db->setQuery("SELECT currency_locale FROM $table WHERE currency_code = " . $this->q($currency))->loadResult();
-        if (!is_string($raw)) {
+        $row = null;
+        if ($currencyId !== null && $currencyId > 0) {
+            $candidate = $this->row("SELECT currency_code, currency_locale FROM $table WHERE currency_id = $currencyId LIMIT 1");
+            if ($candidate !== null && strtoupper((string) ($candidate['currency_code'] ?? '')) === strtoupper($currency)) {
+                $row = $candidate;
+            }
+        }
+        if ($row === null) {
+            $quoted = $this->q($currency);
+            $row = $this->row("SELECT currency_locale FROM $table WHERE currency_code = $quoted AND currency_published = 1 ORDER BY currency_id ASC LIMIT 1")
+                ?? $this->row("SELECT currency_locale FROM $table WHERE currency_code = $quoted ORDER BY currency_id ASC LIMIT 1");
+        }
+        if ($row === null) {
             throw new \RuntimeException('refund_native_currency_unavailable');
         }
-        // HikaShop's native default for an empty locale is two fraction digits.
-        $locale = $raw === '' ? ['int_frac_digits' => 2] : @unserialize($raw, ['allowed_classes' => false]);
-        $scale = is_array($locale) ? filter_var($locale['int_frac_digits'] ?? null, FILTER_VALIDATE_INT,
-            ['options' => ['min_range' => 0, 'max_range' => 12]]) : false;
-        return $scale !== false ? $scale : throw new \RuntimeException('refund_native_currency_unavailable');
+
+        $raw = $row['currency_locale'] ?? null;
+        if ($raw === null || (is_string($raw) && trim($raw) === '')) {
+            $locale = [];
+        } elseif (is_string($raw)) {
+            $decoded = json_decode($raw, true);
+            if (json_last_error() === JSON_ERROR_NONE && is_array($decoded)) {
+                $locale = $decoded;
+            } else {
+                $unserialized = @unserialize($raw, ['allowed_classes' => false]);
+                if (!is_array($unserialized)) {
+                    throw new \RuntimeException('refund_native_currency_unavailable');
+                }
+                $locale = $unserialized;
+            }
+        } else {
+            throw new \RuntimeException('refund_native_currency_unavailable');
+        }
+
+        // HikaShop falls back from int_frac_digits -> frac_digits -> 2.
+        foreach (['int_frac_digits', 'frac_digits'] as $field) {
+            if (!array_key_exists($field, $locale) || $locale[$field] === null || $locale[$field] === '') {
+                continue;
+            }
+            $scale = filter_var($locale[$field], FILTER_VALIDATE_INT, [
+                'options' => ['min_range' => 0, 'max_range' => 12],
+            ]);
+            if ($scale === false) {
+                throw new \RuntimeException('refund_native_currency_unavailable');
+            }
+            return $scale;
+        }
+
+        return 2;
     }
 
     public function nativeRefundStatusAvailable(): bool

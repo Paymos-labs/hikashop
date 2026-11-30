@@ -280,6 +280,297 @@ final class ConnectAdminTest extends TestCase
         self::assertSame([], $transport->requests());
     }
 
+    public function testResolveSiteUrlPrefersLiveSiteAndNormalizesCaseAndDefaultPort(): void
+    {
+        self::assertSame(
+            'https://Store.Example:443/shop/',
+            ConnectAdmin::resolveSiteUrl('  https://Store.Example:443/shop/  ', 'https://internal.proxy.local/shop/')
+        );
+        self::assertSame(
+            'https://fallback.example/shop/',
+            ConnectAdmin::resolveSiteUrl('   ', 'https://fallback.example/shop/')
+        );
+        self::assertSame(
+            'https://fallback.example/shop/',
+            ConnectAdmin::resolveSiteUrl(null, 'https://fallback.example/shop/')
+        );
+
+        // Credentials stored under mixed case / :443 / trailing slash match canonical host cleanly.
+        [$admin, , $fixture, $store] = $this->fixture([
+            $this->deviceResponse(),
+            $this->credentialResponse(),
+        ], 'https://STORE.Example:443/shop/');
+        $this->dispatch($admin, 'start');
+        $fixture->time += 5;
+        self::assertSame(['ok' => true, 'status' => 'connected'], $this->dispatch($admin, 'poll'));
+
+        $canonical = new ConnectAdmin($store, 'https://store.example/shop', self::SECRET);
+        self::assertSame('sk_test_fixture', $canonical->credentials(17)['sandbox']['api_secret']);
+    }
+
+    public function testNullIdentityDistinctRefundTokensAndBindingChangedBannerInJoomlaUi(): void
+    {
+        $script = <<<'PHP'
+declare(strict_types=1);
+namespace Joomla\Database {
+    interface DatabaseInterface {}
+}
+namespace Joomla\CMS\Language {
+    final class Text
+    {
+        public static array $scripts = [];
+        public static function _(string $key): string { return $key; }
+        public static function script(string $key): void { self::$scripts[] = $key; }
+    }
+}
+namespace Joomla\CMS\Session {
+    final class Session
+    {
+        public static function getFormToken(): string { return 'csrf_token_fixture'; }
+        public static function checkToken(string $method = 'post'): bool { return true; }
+    }
+}
+namespace Joomla\CMS\Event\Plugin {
+    final class AjaxEvent
+    {
+        public array $results = [];
+        public function __construct(private readonly object $app) {}
+        public function getApplication(): object { return $this->app; }
+        public function addResult(mixed $result): void { $this->results[] = $result; }
+    }
+}
+namespace Joomla\CMS {
+    final class Factory
+    {
+        public static object $app;
+        public static function getApplication(): object { return self::$app; }
+    }
+}
+namespace {
+    define('_JEXEC', 1);
+    $pluginDir = $argv[1];
+    $sdkSrc = $argv[2];
+    spl_autoload_register(static function (string $class) use ($pluginDir, $sdkSrc): void {
+        $map = [
+            'PaymosHikaShop\\' => $pluginDir . '/src/',
+            'Paymos\\' => $sdkSrc . '/',
+        ];
+        foreach ($map as $prefix => $base) {
+            if (str_starts_with($class, $prefix)) {
+                $file = $base . str_replace('\\', '/', substr($class, strlen($prefix))) . '.php';
+                if (is_file($file)) {
+                    require_once $file;
+                }
+                return;
+            }
+        }
+    });
+
+    function hikashop_config(): object
+    {
+        return new class {
+            public function get(string $key, mixed $default = null): mixed { return 'all'; }
+        };
+    }
+    function hikashop_isAllowed(mixed $acl): bool { return true; }
+
+    $installation = '11111111-2222-4333-8444-555555555555';
+    $secret = 'ui-fixture-secret';
+    $envs = [];
+    foreach (['sandbox' => 'test', 'live' => 'live'] as $e => $p) {
+        $envs[$e] = ['api_key' => "pk_{$p}_x", 'api_secret' => "sk_{$p}_x", 'project_id' => 'prj_x', 'webhook_secret' => "whsec_{$p}_x"];
+    }
+    $movedEnvelope = \Paymos\Plugin\AesGcmEnvelope::seal(
+        ['plugin' => 'hikashop', 'source_url' => 'https://old-domain.example/shop', 'environments' => $envs],
+        "$secret\n$installation",
+        'paymos-hikashop-v1:17:credentials'
+    );
+
+    final class UiFixtureDb implements \Joomla\Database\DatabaseInterface
+    {
+        public string $sql = '';
+        public array $connections = [];
+        public function __construct(private readonly string $installation, string $movedEnvelope)
+        {
+            $this->connections[17] = [
+                'method_id' => 17, 'mode' => 'sandbox', 'credentials_envelope' => $movedEnvelope,
+                'device_user_id' => null, 'device_expires_at' => null, 'device_poll_at' => null,
+            ];
+            $this->connections[19] = [
+                'method_id' => 19, 'mode' => 'sandbox', 'credentials_envelope' => null,
+                'device_user_id' => null, 'device_expires_at' => null, 'device_poll_at' => null,
+            ];
+        }
+        public function quoteName(string $n): string { return "`$n`"; }
+        public function quote(string $v): string { return "'$v'"; }
+        public function setQuery(string $sql): self { $this->sql = $sql; return $this; }
+        public function loadResult(): mixed { return str_contains($this->sql, 'installation_id') ? $this->installation : 'EUR'; }
+        public function loadAssoc(): ?array
+        {
+            if (preg_match('/hikashop_payment` WHERE payment_id = (\d+)/', $this->sql, $m)) {
+                return ['payment_id' => (int) $m[1], 'payment_type' => 'paymos', 'payment_published' => 1];
+            }
+            if (preg_match('/hikashop_paymos_connection` WHERE method_id = (\d+)/', $this->sql, $m)) {
+                return $this->connections[(int) $m[1]] ?? null;
+            }
+            if (preg_match('/hikashop_order` WHERE order_id = (\d+)/', $this->sql, $m)) {
+                return ['order_id' => (int) $m[1], 'order_payment_id' => '17', 'order_payment_method' => 'paymos',
+                    'order_status' => 'confirmed', 'order_full_price' => '12.34000', 'order_currency_id' => 1];
+            }
+            return null;
+        }
+    }
+
+    final class UiFixtureApp
+    {
+        public ?object $identity = null;
+        public array $headers = [];
+        public function isClient(string $client): bool { return $client === 'administrator'; }
+        public function getIdentity(): ?object { return $this->identity; }
+        public function getSession(): object
+        {
+            return new class {
+                public function isNew(): bool { return false; }
+                public function getId(): string { return 'sess_1'; }
+            };
+        }
+        public function getInput(): object
+        {
+            return new class {
+                public object $server;
+                public object $post;
+                public function __construct()
+                {
+                    $this->server = new class {
+                        public function getString(string $k): string { return $k === 'REQUEST_METHOD' ? 'POST' : ''; }
+                    };
+                    $this->post = new class {
+                        public function get(string $k, mixed $d = null, string $f = 'cmd'): mixed { return $d; }
+                    };
+                }
+                public function getCmd(string $k): string
+                {
+                    return match ($k) {
+                        'option' => 'com_ajax',
+                        'plugin' => 'paymos',
+                        'group' => 'hikashoppayment',
+                        default => '',
+                    };
+                }
+                public function getWord(string $k): string { return $k === 'format' ? 'json' : ''; }
+            };
+        }
+        public function setHeader(string $name, string $value, bool $replace = false): void
+        {
+            $this->headers[$name] = $value;
+        }
+        public function getDocument(): object
+        {
+            return new class {
+                public function getWebAssetManager(): object
+                {
+                    return new class {
+                        private bool $registered = false;
+                        public function assetExists(string $type, string $name): bool { return $this->registered; }
+                        public function registerAndUseScript(string $name, string $uri, array $opts, array $attrs, array $deps): void { $this->registered = true; }
+                    };
+                }
+            };
+        }
+    }
+
+    $app = new UiFixtureApp();
+    \Joomla\CMS\Factory::$app = $app;
+    $db = new UiFixtureDb($installation, $movedEnvelope);
+    $store = new \PaymosHikaShop\Store($db);
+    $admin = new \PaymosHikaShop\ConnectAdmin($store, 'https://new-domain.example/shop', $secret);
+
+    // 1. Null identity in handleAjax -> 403 Forbidden (NOT 503), and renderConnection/renderOrderPanel -> ''.
+    $event = new \Joomla\CMS\Event\Plugin\AjaxEvent($app);
+    $admin->handleAjax($event);
+    $nullAjaxResult = $event->results[0] ?? null;
+    $nullAjaxStatus = $app->headers['Status'] ?? null;
+    $nullConnHtml = $admin->renderConnection(17);
+    $nullOrderHtml = $admin->renderOrderPanel(17, 42, ['allow_full' => true, 'allow_overpayment' => true]);
+
+    // 2. Logged-in admin: renderConnection shows distinct binding_changed banner vs disconnected.
+    $app->identity = new class {
+        public bool $guest = false;
+        public int $id = 42;
+        public function authorise(string $action, string $asset): bool { return true; }
+    };
+    $bindingChangedHtml = $admin->renderConnection(17);
+    $disconnectedHtml = $admin->renderConnection(19);
+
+    // 3. renderOrderPanel emits distinct per-button data-paymos-request-token for full vs overpayment.
+    $orderPanelHtml = $admin->renderOrderPanel(17, 42, ['allow_full' => true, 'allow_overpayment' => true]);
+
+    echo json_encode([
+        'nullAjaxResult' => $nullAjaxResult,
+        'nullAjaxStatus' => $nullAjaxStatus,
+        'nullConnHtml' => $nullConnHtml,
+        'nullOrderHtml' => $nullOrderHtml,
+        'bindingChangedHtml' => $bindingChangedHtml,
+        'disconnectedHtml' => $disconnectedHtml,
+        'orderPanelHtml' => $orderPanelHtml,
+        'scripts' => \Joomla\CMS\Language\Text::$scripts,
+    ], JSON_THROW_ON_ERROR);
+}
+PHP;
+        $cmd = [PHP_BINARY];
+        $ini = php_ini_loaded_file();
+        if (is_string($ini) && $ini !== '') {
+            $cmd[] = '-c';
+            $cmd[] = $ini;
+        }
+        $sdkSrc = is_dir(dirname(__DIR__) . '/vendor/paymos/php-sdk/src')
+            ? dirname(__DIR__) . '/vendor/paymos/php-sdk/src'
+            : dirname(__DIR__, 2) . '/php-sdk/src';
+        $cmd = array_merge($cmd, [
+            '-d', 'display_errors=stderr', '-r', $script,
+            dirname(__DIR__), $sdkSrc,
+        ]);
+        $process = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        self::assertIsResource($process);
+        fclose($pipes[0]);
+        $output = stream_get_contents($pipes[1]);
+        $errors = stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        self::assertSame(0, proc_close($process), (string) $errors);
+
+        $data = json_decode((string) $output, true, 512, JSON_THROW_ON_ERROR);
+        self::assertSame(['ok' => false, 'status' => 'forbidden'], $data['nullAjaxResult']);
+        self::assertSame('403 Forbidden', $data['nullAjaxStatus']);
+        self::assertSame('', $data['nullConnHtml']);
+        self::assertSame('', $data['nullOrderHtml']);
+
+        // Distinct binding-changed banner vs generic disconnected banner.
+        self::assertStringContainsString('PLG_HIKASHOPPAYMENT_PAYMOS_STATUS_BINDING_CHANGED', $data['bindingChangedHtml']);
+        self::assertStringContainsString('data-paymos-binding-changed="1"', $data['bindingChangedHtml']);
+        self::assertStringContainsString('PLG_HIKASHOPPAYMENT_PAYMOS_STATUS_DISCONNECTED', $data['disconnectedHtml']);
+        self::assertStringNotContainsString('data-paymos-binding-changed', $data['disconnectedHtml']);
+        self::assertContains('PLG_HIKASHOPPAYMENT_PAYMOS_STATUS_BINDING_CHANGED', $data['scripts']);
+
+        // Distinct per-button data-paymos-request-token on full vs overpayment, none shared on <section>.
+        $orderHtml = $data['orderPanelHtml'];
+        self::assertMatchesRegularExpression('/<section\b[^>]*>/', $orderHtml);
+        preg_match('/<section\b[^>]*>/', $orderHtml, $sectionTag);
+        self::assertStringNotContainsString('data-paymos-request-token', $sectionTag[0]);
+        self::assertSame(
+            1,
+            preg_match('/data-paymos-refund-mode="full" data-paymos-request-token="([a-f0-9]{32})"/', $orderHtml, $fullToken)
+        );
+        self::assertSame(
+            1,
+            preg_match('/data-paymos-refund-mode="overpayment" data-paymos-request-token="([a-f0-9]{32})"/', $orderHtml, $overToken)
+        );
+        self::assertNotSame($fullToken[1], $overToken[1]);
+
+        $adminJs = (string) file_get_contents(dirname(__DIR__) . '/media/admin.js');
+        self::assertStringContainsString('button.dataset.paymosRequestToken', $adminJs);
+    }
+
     private function dispatch(ConnectAdmin $admin, string $action, array $input = [], array $context = []): array
     {
         return $admin->dispatch($input + ['action' => $action, 'method_id' => '17'], $context + self::CONTEXT);

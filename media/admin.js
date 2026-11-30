@@ -17,7 +17,10 @@
     }
 
     function setStatus(panel, status) {
-        panel.querySelector('[data-paymos-status]').textContent = message('STATUS_' + status.toUpperCase());
+        const el = panel.querySelector('[data-paymos-status]');
+        el.textContent = message('STATUS_' + status.toUpperCase());
+        el.classList.remove('alert', 'alert-warning');
+        delete el.dataset.paymosBindingChanged;
     }
 
     function stopPolling(panel, state) {
@@ -178,7 +181,7 @@
                 }
                 fields.order_id = panel.dataset.paymosOrder;
                 fields.mode = mode;
-                fields.request_token = panel.dataset.paymosRequestToken;
+                fields.request_token = button.dataset.paymosRequestToken || panel.dataset.paymosRequestToken;
                 break;
             }
             case 'reconcile':
