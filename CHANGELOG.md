@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [1.1.6] - 2026-12-08
+
+- chore: bundle Paymos PHP SDK v1.13.3
+- chore: rebuild canonical CMS package
+
 ## [1.1.5] - 2026-11-30
 
 - fix(plugins): fix PHP 8.5 SplObjectStorage deprecation, ruff/mypy python-sdk fallback, and isolated mirror preflight paths
