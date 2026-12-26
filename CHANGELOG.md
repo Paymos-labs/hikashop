@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [1.1.7] - 2026-12-26
+
+- chore: bundle Paymos PHP SDK v1.13.4
+
 ## [1.1.6] - 2026-12-08
 
 - chore: bundle Paymos PHP SDK v1.13.3
