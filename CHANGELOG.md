@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [1.1.9] - 2026-12-28
+
+- security(plugins): enforce active-environment isolation and strict boolean is_test across 26 packages
+- chore: bundle Paymos PHP SDK v1.14.1
+
 ## [1.1.8] - 2026-12-27
 
 - chore: bundle Paymos PHP SDK v1.14.0

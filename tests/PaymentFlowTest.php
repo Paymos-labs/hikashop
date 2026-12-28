@@ -1551,6 +1551,92 @@ PHP;
         self::assertSame(1, $fixture->projections);
     }
 
+    public function testSandboxPaidWebhookAndReconcileAreBlockedWhenMethodSwitchedToLive(): void
+    {
+        [$payments, $fixture, $transport] = $this->scenario();
+        $fixture->respond($transport, 'awaiting_client');
+        $payments->start(42, 17);
+        self::assertSame('sandbox', $fixture->attempts[1]['environment']);
+
+        // Switch the owning payment method from sandbox to live.
+        $fixture->mode = 'live';
+
+        // Signed sandbox paid webhook must route to review, exit non-5xx (200), and NEVER confirm the order.
+        $fixture->respond($transport, 'paid');
+        $event = $this->event($fixture, 'evt_sbx_in_live', 'paid');
+        self::assertSame(200, $payments->webhook(...$event));
+        self::assertSame('created', $fixture->order['order_status']);
+        self::assertSame(0, $fixture->projections);
+        self::assertSame([], $fixture->effects);
+        self::assertSame([], $fixture->history);
+        self::assertSame('paymos_environment_mismatch', $fixture->attempts[1]['review_reason']);
+        self::assertSame(1, $fixture->events['evt_sbx_in_live']['committed']);
+
+        // Admin reconcile must also hold in review without calling modifyOrder(..., 'confirmed').
+        $fixture->respond($transport, 'paid');
+        self::assertSame('review', $payments->reconcile(42, 17));
+        self::assertSame('created', $fixture->order['order_status']);
+        self::assertSame(0, $fixture->projections);
+        self::assertSame('paymos_environment_mismatch', $fixture->attempts[1]['review_reason']);
+
+        // Checkout start must not bypass the review hold.
+        $this->assertFailure('paymos_payment_needs_review', fn () => $payments->start(42, 17));
+    }
+
+    public function testLivePaidWebhookAndReconcileAreHeldWhenMethodSwitchedToSandbox(): void
+    {
+        [$payments, $fixture, $transport] = $this->scenario();
+        $fixture->mode = 'live';
+        $fixture->respond($transport, 'awaiting_client');
+        $payments->start(42, 17);
+        self::assertSame('live', $fixture->attempts[1]['environment']);
+
+        // Temporarily switch the owning payment method to sandbox.
+        $fixture->mode = 'sandbox';
+
+        $fixture->respond($transport, 'paid');
+        $event = $this->event($fixture, 'evt_live_in_sbx', 'paid', [], 'live');
+        self::assertSame(200, $payments->webhook(...$event));
+        self::assertSame('created', $fixture->order['order_status']);
+        self::assertSame(0, $fixture->projections);
+        self::assertSame([], $fixture->effects);
+        self::assertSame('paymos_environment_mismatch', $fixture->attempts[1]['review_reason']);
+        self::assertSame(1, $fixture->events['evt_live_in_sbx']['committed']);
+
+        $fixture->respond($transport, 'paid');
+        self::assertSame('review', $payments->reconcile(42, 17));
+        self::assertSame('created', $fixture->order['order_status']);
+        self::assertSame(0, $fixture->projections);
+        self::assertSame('paymos_environment_mismatch', $fixture->attempts[1]['review_reason']);
+    }
+
+    public function testWebhookAndReconcileRejectNullOrMissingIsTestFailClosed(): void
+    {
+        [$payments, $fixture, $transport] = $this->scenario();
+        $fixture->respond($transport, 'awaiting_client');
+        $payments->start(42, 17);
+
+        // Null is_test webhook -> rejected fail-closed with 400.
+        self::assertSame(400, $payments->webhook(...$this->event($fixture, 'evt_null_is_test', 'paid', ['is_test' => null])));
+
+        // Missing is_test webhook -> rejected fail-closed with 400.
+        $now = time();
+        $data = $fixture->invoice('paid');
+        unset($data['payment_url'], $data['is_test']);
+        $rawMissing = json_encode([
+            'event_id' => 'evt_missing_is_test', 'event_type' => 'invoice.paid',
+            'version' => 1, 'occurred_at' => $now, 'data' => $data,
+        ], JSON_THROW_ON_ERROR);
+        $sigMissing = 't=' . $now . ',v1=' . hash_hmac('sha256', $now . '.' . $rawMissing, 'whsec_test_fixture');
+        self::assertSame(400, $payments->webhook($rawMissing, $sigMissing, $now));
+
+        // API invoice response with null is_test in reconcile -> binding conflict, zero projections.
+        $fixture->respond($transport, 'paid', 1, ['is_test' => null]);
+        $this->assertFailure('paymos_invoice_binding_conflict', fn () => $payments->reconcile(42, 17));
+        self::assertSame('created', $fixture->order['order_status']);
+        self::assertSame(0, $fixture->projections);
+    }
+
     private static function minorUnitError(): HttpResponse
     {
         return new HttpResponse(400, json_encode([

@@ -18,6 +18,7 @@ use Paymos\Exception\TimestampSkewException;
 use Paymos\Exception\ValidationException;
 use Paymos\Plugin\AmountGuard;
 use Paymos\Plugin\CredentialSet;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\InvoiceReconciler;
 use Paymos\Plugin\InvoiceRenewal;
 use Paymos\Plugin\InvoiceReplacement;
@@ -46,6 +47,7 @@ final class Payments
     private const PRIOR_PAYMENT_REVIEW = 'paymos_previous_attempt_paid';
     private const UNBOUND_REFUND_REVIEW = 'paymos_refund_unbound';
     private const FULL_REFUND_REVIEW = 'paymos_full_refund_before_payment';
+    private const ENVIRONMENT_MISMATCH_REVIEW = 'paymos_environment_mismatch';
 
     private readonly Closure $projectOrder;
     private readonly ?Closure $onVerifiedWithdrawal;
@@ -360,7 +362,9 @@ final class Payments
             $verified = (new MultiEnvironmentWebhookVerifier($secrets, $events))->process($signature, $rawBody, $now);
             $environment = $verified->environment();
             $event = $verified->event();
-            if ($environment !== $attempt['environment'] || ($data['is_test'] ?? null) !== ($environment === 'sandbox')
+            if ($environment !== $attempt['environment']
+                || !array_key_exists('is_test', $data)
+                || !EnvironmentGuard::matchesIsTest($data['is_test'], $environment)
                 || ($data['project_id'] ?? null) !== $attempt['project_id']
                 || ($attempt['invoice_id'] !== null && $attempt['invoice_id'] !== $invoiceId)) {
                 return 400;
@@ -627,7 +631,8 @@ final class Payments
         return is_array($order) && ($invoice['invoice_id'] ?? null) === $invoiceId
             && ($attempt['invoice_id'] === null || $attempt['invoice_id'] === $invoiceId)
             && ($invoice['project_id'] ?? null) === $attempt['project_id']
-            && ($invoice['is_test'] ?? null) === ($attempt['environment'] === 'sandbox')
+            && array_key_exists('is_test', $invoice)
+            && EnvironmentGuard::matchesIsTest($invoice['is_test'], $attempt['environment'] ?? null)
             && in_array($invoice['status'] ?? null, [...self::OPEN, ...self::PAID, ...self::CLOSED_UNPAID], true)
             && ($order['external_id'] ?? null) === $attempt['external_order_id']
             && is_string($order['amount'] ?? null) && AmountGuard::amountsEqual($order['amount'], $attempt['amount'])
@@ -649,8 +654,17 @@ final class Payments
     {
         return in_array($attempt['review_reason'], [
             self::LATE_REVIEW, self::PRIOR_PAYMENT_REVIEW, self::PROJECTION_UNVERIFIED, self::UNBOUND_REFUND_REVIEW,
-            self::FULL_REFUND_REVIEW,
+            self::FULL_REFUND_REVIEW, self::ENVIRONMENT_MISMATCH_REVIEW,
         ], true);
+    }
+
+    private function activeModeForMethod(int $methodId): string
+    {
+        if ($this->store->connection($methodId) === null) {
+            return '';
+        }
+
+        return EnvironmentGuard::normalize($this->connect->mode($methodId));
     }
 
     private function applyInvoice(
@@ -740,7 +754,8 @@ final class Payments
             if (!is_string($id) || !preg_match('/\Awdr_[a-zA-Z0-9]{1,46}\z/', $id) || isset($seen[$id])
                 || !is_string($externalId) || trim($externalId) === '' || ($refund['type'] ?? null) !== 'refund'
                 || ($refund['invoice_id'] ?? null) !== $invoiceId || ($refund['project_id'] ?? null) !== $attempt['project_id']
-                || ($refund['is_test'] ?? null) !== ($attempt['environment'] === 'sandbox')
+                || !array_key_exists('is_test', $refund)
+                || !EnvironmentGuard::matchesIsTest($refund['is_test'], $attempt['environment'] ?? null)
                 || ($refund['status'] ?? null) !== 'completed' || ($refund['is_final'] ?? null) !== true
                 || !in_array($mode, ['full', 'overpayment'], true)) {
                 throw new \RuntimeException('paymos_refund_snapshot_invalid');
@@ -769,6 +784,9 @@ final class Payments
         }
         if (!in_array($status, self::PAID, true)) {
             return null;
+        }
+        if (!EnvironmentGuard::isSettlementAllowed($attempt['environment'] ?? null, $this->activeModeForMethod($attempt['method_id']))) {
+            return self::ENVIRONMENT_MISMATCH_REVIEW;
         }
         if ($order === null || !$this->matchesOrder($order, $attempt) || $this->store->nativeMethod($attempt['method_id']) === null) {
             return Store::NATIVE_ORDER_CHANGED_REVIEW;
