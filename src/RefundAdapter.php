@@ -176,7 +176,12 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                     if ($latest['review_reason'] === null || Store::isRecoverableNativeReview($latest['review_reason'])) {
                         $this->store->recordAttemptState($latest['order_id'], $latest['generation'], $latest['status'], 'paymos_refund_unbound');
                     }
+                    $activeMode = $this->store->connection($latest['method_id']) !== null
+                        ? $this->connect->mode($latest['method_id'])
+                        : null;
                     if ($current !== null && $current['generation'] !== $latest['generation']
+                        && ($current['environment'] ?? null) === $latest['environment']
+                        && $latest['environment'] === $activeMode
                         && ($current['review_reason'] === null || Store::isRecoverableNativeReview($current['review_reason']))) {
                         $this->store->recordAttemptState($current['order_id'], $current['generation'], $current['status'], 'paymos_refund_unbound');
                     }

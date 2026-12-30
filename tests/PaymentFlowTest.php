@@ -223,16 +223,24 @@ final class PaymentFlowTest extends TestCase
             array_column($transport->requests, 'path'));
     }
 
-    public function testReverseReadWithForeignBindingDoesNotAcknowledgeOrFulfill(): void
+    public function testReverseReadWithForeignBindingFlagsManualReviewCommitsDedupAndReturns200(): void
     {
         [$payments, $fixture, $transport] = $this->scenario();
         $fixture->respond($transport, 'awaiting_client');
         $payments->start(42, 17);
         $fixture->respond($transport, 'paid', 1, ['project_id' => 'prj_other']);
 
-        self::assertSame(503, $payments->webhook(...$this->event($fixture, 'evt_wrong_reverse', 'paid')));
-        self::assertSame([], $fixture->events);
+        $event = $this->event($fixture, 'evt_wrong_reverse', 'paid');
+        self::assertSame(200, $payments->webhook(...$event));
+        self::assertSame(1, $fixture->events['evt_wrong_reverse']['committed']);
+        self::assertSame('paymos_reverse_verification_failed', $fixture->attempts[1]['review_reason']);
         self::assertSame(0, $fixture->projections);
+        self::assertSame('created', $fixture->order['order_status']);
+
+        // Replay is deduplicated with 0 additional API calls.
+        $callsAfterFirst = count($transport->requests);
+        self::assertSame(200, $payments->webhook(...$event));
+        self::assertCount($callsAfterFirst, $transport->requests);
     }
 
     #[TestWith(['order_full_price', '12.35000', 'paymos_native_order_changed', 'paid', true])]
@@ -1361,10 +1369,14 @@ PHP;
         ]];
         self::assertSame(401, $payments->webhook($existingRaw, $badSig, $now));
 
-        // 6. Authenticated request for an unknown invoice ID -> 404.
+        // 6. Authenticated request for an unknown/foreign invoice ID -> 200 + dedup commit (0 API calls, no 404 storm).
         $fixture->connections = $savedConnections;
         $validUnknownSig = 't=' . $now . ',v1=' . hash_hmac('sha256', $now . '.' . $unknownRaw, 'whsec_test_fixture');
-        self::assertSame(404, $payments->webhook($unknownRaw, $validUnknownSig, $now));
+        $apiCountBefore = count($transport->requests);
+        self::assertSame(200, $payments->webhook($unknownRaw, $validUnknownSig, $now));
+        self::assertSame(1, $fixture->events['evt_unknown']['committed']);
+        self::assertCount($apiCountBefore, $transport->requests);
+        self::assertSame(200, $payments->webhook($unknownRaw, $validUnknownSig, $now));
 
         // 7. Second connected method with distinct webhook secret cannot authenticate method 17's invoice -> 401.
         $otherEnvs = [];
@@ -1635,6 +1647,151 @@ PHP;
         $this->assertFailure('paymos_invoice_binding_conflict', fn () => $payments->reconcile(42, 17));
         self::assertSame('created', $fixture->order['order_status']);
         self::assertSame(0, $fixture->projections);
+    }
+
+    public function testPriorSandboxPaidAndPaidLateWebhooksNeverPoisonLiveCurrentAttempt(): void
+    {
+        // A10-05: Sandbox Gen 1 late/paid webhooks must NOT write PRIOR_PAYMENT_REVIEW onto LIVE Gen 2.
+        foreach (['paid_late', 'paid'] as $scenario) {
+            [$payments, $fixture, $transport] = $this->scenario();
+            $fixture->respond($transport, 'awaiting_client', 1);
+            $payments->start(42, 17);
+            self::assertSame('sandbox', $fixture->attempts[1]['environment']);
+
+            // Switch method to live and replace Gen 1 with LIVE Gen 2.
+            $fixture->mode = 'live';
+            $fixture->respond($transport, 'expired', 1);
+            $fixture->respond($transport, 'awaiting_client', 2);
+            $payments->start(42, 17);
+            self::assertSame('live', $fixture->attempts[2]['environment']);
+            self::assertNull($fixture->attempts[2]['review_reason']);
+
+            if ($scenario === 'paid_late') {
+                $fixture->respond($transport, 'expired', 1, ['paid_late_at' => time()]);
+                $event = $this->event($fixture, 'evt_sbx_gen1_late', 'expired', [], 'sandbox', 'invoice.paid_late');
+            } else {
+                $fixture->respond($transport, 'paid', 1);
+                $event = $this->event($fixture, 'evt_sbx_gen1_paid', 'paid', [], 'sandbox', 'invoice.paid');
+            }
+
+            self::assertSame(200, $payments->webhook(...$event));
+            self::assertSame('paymos_environment_mismatch', $fixture->attempts[1]['review_reason']);
+            self::assertNull($fixture->attempts[2]['review_reason'], "Scenario $scenario must not poison LIVE Gen 2.");
+            self::assertSame('awaiting_client', $fixture->attempts[2]['status']);
+            self::assertSame('created', $fixture->order['order_status']);
+            self::assertSame(0, $fixture->projections);
+
+            // LIVE Gen 2 remains payable and settles normally on its live webhook.
+            $fixture->respond($transport, 'paid', 2);
+            $liveData = $fixture->invoice('paid', 2);
+            unset($liveData['payment_url']);
+            $now = time();
+            $liveRaw = json_encode([
+                'event_id' => 'evt_live_gen2_paid_' . $scenario,
+                'event_type' => 'invoice.paid',
+                'version' => 1,
+                'occurred_at' => $now,
+                'data' => $liveData,
+            ], JSON_THROW_ON_ERROR);
+            $liveSig = 't=' . $now . ',v1=' . hash_hmac('sha256', $now . '.' . $liveRaw, 'whsec_live_fixture');
+            self::assertSame(200, $payments->webhook($liveRaw, $liveSig, $now));
+            self::assertSame('confirmed', $fixture->order['order_status']);
+            self::assertNull($fixture->attempts[2]['review_reason']);
+        }
+
+        // Even if active mode is toggled back to sandbox while Gen 2 is LIVE, Gen 1 sandbox paid_late
+        // must still NOT mutate LIVE Gen 2 because $current['environment'] !== $attempt['environment'].
+        [$payments, $fixture, $transport] = $this->scenario();
+        $fixture->respond($transport, 'awaiting_client', 1);
+        $payments->start(42, 17);
+        $fixture->mode = 'live';
+        $fixture->respond($transport, 'expired', 1);
+        $fixture->respond($transport, 'awaiting_client', 2);
+        $payments->start(42, 17);
+        $fixture->mode = 'sandbox';
+
+        $fixture->respond($transport, 'expired', 1, ['paid_late_at' => time()]);
+        self::assertSame(200, $payments->webhook(...$this->event($fixture, 'evt_sbx_gen1_late_toggled', 'expired', [], 'sandbox', 'invoice.paid_late')));
+        self::assertSame('paymos_paid_late', $fixture->attempts[1]['review_reason']);
+        self::assertNull($fixture->attempts[2]['review_reason']);
+    }
+
+    public function testR10A405NonTransient4xxForeignInvoiceAndTransient503(): void
+    {
+        // 1. Non-transient 4xx (400, 401, 403, 404, 410, 422) on reverse verify -> HTTP 200 + manual review + dedup commit.
+        foreach ([400, 401, 403, 404, 410, 422] as $code) {
+            [$payments, $fixture, $transport] = $this->scenario();
+            $fixture->respond($transport, 'awaiting_client');
+            $payments->start(42, 17);
+            $transport->queue(new HttpResponse($code, json_encode([
+                'type' => 'https://paymos.io/docs/errors/codes#not_found',
+                'title' => 'Client Error',
+                'status' => $code,
+                'detail' => 'Permanent error ' . $code,
+                'code' => 'not_found',
+            ], JSON_THROW_ON_ERROR), ['Content-Type' => 'application/problem+json']));
+
+            $ev = $this->event($fixture, 'evt_4xx_' . $code, 'paid');
+            self::assertSame(200, $payments->webhook(...$ev), "Non-transient HTTP {$code} must return 200.");
+            self::assertSame(1, $fixture->events['evt_4xx_' . $code]['committed'] ?? 0);
+            self::assertSame('paymos_reverse_verification_failed', $fixture->attempts[1]['review_reason']);
+            self::assertSame(0, $fixture->projections);
+            self::assertSame('created', $fixture->order['order_status']);
+
+            // Replay deduplicates without issuing another API call.
+            self::assertSame(200, $payments->webhook(...$ev));
+            self::assertCount(2, $transport->requests);
+        }
+
+        // 2. Transient 408 / 429 / 503 and transport exceptions preserve HTTP 503 + release dedup so retry settles.
+        foreach ([408, 429, 503] as $transientCode) {
+            [$payments, $fixture, $transport] = $this->scenario();
+            $fixture->respond($transport, 'awaiting_client');
+            $payments->start(42, 17);
+            $transport->queue(new HttpResponse($transientCode, '{}', ['Retry-After' => '0']));
+
+            $ev = $this->event($fixture, 'evt_transient_' . $transientCode, 'paid');
+            self::assertSame(503, $payments->webhook(...$ev), "Transient HTTP {$transientCode} must return 503.");
+            self::assertArrayNotHasKey('evt_transient_' . $transientCode, $fixture->events);
+            self::assertNull($fixture->attempts[1]['review_reason']);
+
+            // Retry after upstream recovers succeeds.
+            $fixture->respond($transport, 'paid');
+            self::assertSame(200, $payments->webhook(...$ev));
+            self::assertSame('confirmed', $fixture->order['order_status']);
+        }
+
+        // 3. Transport timeout exception preserves HTTP 503.
+        [$paymentsNet, $fixtureNet, $transportNet] = $this->scenario();
+        $fixtureNet->respond($transportNet, 'awaiting_client');
+        $paymentsNet->start(42, 17);
+        $transportNet->queue(static function (): never {
+            throw new \RuntimeException('Paymos HTTP error: timed out');
+        });
+        $netEv = $this->event($fixtureNet, 'evt_net_timeout', 'paid');
+        self::assertSame(503, $paymentsNet->webhook(...$netEv));
+        self::assertArrayNotHasKey('evt_net_timeout', $fixtureNet->events);
+
+        // 4. Foreign-project invoice.* with valid signature -> HTTP 200 + dedup commit + 0 API calls.
+        [$paymentsForeign, $fixtureForeign, $transportForeign] = $this->scenario();
+        $now = time();
+        $foreignRaw = json_encode([
+            'event_id' => 'evt_foreign_proj_inv',
+            'event_type' => 'invoice.paid',
+            'version' => 1,
+            'occurred_at' => $now,
+            'data' => [
+                'invoice_id' => 'inv_foreign_proj_1',
+                'project_id' => 'prj_other_store',
+                'is_test' => true,
+                'status' => 'paid',
+                'order' => ['external_id' => 'wc_order_55', 'amount' => '20', 'currency' => 'EUR'],
+            ],
+        ], JSON_THROW_ON_ERROR);
+        $foreignSig = 't=' . $now . ',v1=' . hash_hmac('sha256', $now . '.' . $foreignRaw, 'whsec_test_fixture');
+        self::assertSame(200, $paymentsForeign->webhook($foreignRaw, $foreignSig, $now));
+        self::assertSame(1, $fixtureForeign->events['evt_foreign_proj_inv']['committed'] ?? 0);
+        self::assertCount(0, $transportForeign->requests);
     }
 
     private static function minorUnitError(): HttpResponse

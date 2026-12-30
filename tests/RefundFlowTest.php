@@ -20,6 +20,7 @@ use Paymos\Plugin\RefundIntent;
 use Paymos\Plugin\RefundStates;
 use Paymos\Webhook\WebhookEvent;
 use PaymosHikaShop\ConnectAdmin;
+use PaymosHikaShop\Payments;
 use PaymosHikaShop\RefundAdapter;
 use PaymosHikaShop\RefundStore;
 use PaymosHikaShop\Store;
@@ -738,6 +739,120 @@ final class RefundFlowTest extends TestCase
         self::assertSame('refunded', $fixture->orders[42]['order_status']);
     }
 
+    public function testUnboundSandboxWithdrawalNeverPoisonsLiveCurrentAttempt(): void
+    {
+        // B9-02: Unbound sandbox withdrawal on Gen 1 must NOT write paymos_refund_unbound onto LIVE Gen 2.
+        [$adapter, $fixture] = $this->scenario();
+        $fixture->mode = 'live';
+        $fixture->addSecondGeneration('live', 'inv_fixture_live');
+
+        $adapter->callback($fixture->event([
+            'withdrawal_id' => 'wd_external_sbx',
+            'external_order_id' => 'outside-sbx-refund',
+        ]), 'sandbox');
+
+        self::assertSame('paymos_refund_unbound', $fixture->attempts[1]['review_reason']);
+        self::assertNull($fixture->attempts[2]['review_reason'], 'LIVE Gen 2 must stay clean.');
+
+        // Even when active mode is toggled back to sandbox, LIVE Gen 2 must still stay clean
+        // because $current['environment'] !== $latest['environment'].
+        [$adapterToggled, $fixtureToggled] = $this->scenario();
+        $fixtureToggled->mode = 'sandbox';
+        $fixtureToggled->addSecondGeneration('live', 'inv_fixture_live');
+        $adapterToggled->callback($fixtureToggled->event([
+            'withdrawal_id' => 'wd_external_sbx_2',
+            'external_order_id' => 'outside-sbx-refund-2',
+        ]), 'sandbox');
+        self::assertSame('paymos_refund_unbound', $fixtureToggled->attempts[1]['review_reason']);
+        self::assertNull($fixtureToggled->attempts[2]['review_reason']);
+
+        // When both Gen 1 and Gen 2 are sandbox but active mode is live, Gen 2 must not be mutated.
+        [$adapterModeDiff, $fixtureModeDiff] = $this->scenario();
+        $fixtureModeDiff->mode = 'live';
+        $fixtureModeDiff->addSecondGeneration('sandbox', 'inv_fixture_sbx_2');
+        $adapterModeDiff->callback($fixtureModeDiff->event([
+            'withdrawal_id' => 'wd_external_sbx_3',
+            'external_order_id' => 'outside-sbx-refund-3',
+        ]), 'sandbox');
+        self::assertSame('paymos_refund_unbound', $fixtureModeDiff->attempts[1]['review_reason']);
+        self::assertNull($fixtureModeDiff->attempts[2]['review_reason']);
+
+        // When Gen 1, Gen 2, and active mode are ALL sandbox, both attempts receive paymos_refund_unbound.
+        [$adapterSameEnv, $fixtureSameEnv] = $this->scenario();
+        $fixtureSameEnv->mode = 'sandbox';
+        $fixtureSameEnv->addSecondGeneration('sandbox', 'inv_fixture_sbx_2');
+        $adapterSameEnv->callback($fixtureSameEnv->event([
+            'withdrawal_id' => 'wd_external_sbx_4',
+            'external_order_id' => 'outside-sbx-refund-4',
+        ]), 'sandbox');
+        self::assertSame('paymos_refund_unbound', $fixtureSameEnv->attempts[1]['review_reason']);
+        self::assertSame('paymos_refund_unbound', $fixtureSameEnv->attempts[2]['review_reason']);
+    }
+
+    public function testR10A405NonRefundPayoutAndForeignRefundWebhooksReturn200WithZeroApiCalls(): void
+    {
+        [$adapter, $fixture, , $connect, $clientFactory, $store] = $this->scenarioWithInternals();
+        $payments = new Payments(
+            $store,
+            $connect,
+            static fn (): never => throw new \LogicException('Unexpected order projection'),
+            $adapter->callback(...),
+            $clientFactory
+        );
+        $now = time();
+        $sign = static fn (string $raw, string $secret = 'whsec_test_fixture'): string =>
+            't=' . $now . ',v1=' . hash_hmac('sha256', $now . '.' . $raw, $secret);
+
+        // 1. Non-refund merchant payout withdrawal.* (type != 'refund', no invoice_id) -> HTTP 200 + dedup commit + 0 API calls.
+        foreach (['payout', 'withdrawal'] as $idx => $payoutType) {
+            $eventId = 'evt_merchant_payout_' . $idx;
+            $raw = json_encode([
+                'event_id' => $eventId,
+                'event_type' => 'withdrawal.completed',
+                'version' => 1,
+                'occurred_at' => $now,
+                'data' => [
+                    'withdrawal_id' => 'wdr_payout_' . $idx,
+                    'type' => $payoutType,
+                    'project_id' => 'prj_fixture',
+                    'is_test' => true,
+                    'status' => 'completed',
+                ],
+            ], JSON_THROW_ON_ERROR);
+            self::assertSame(401, $payments->webhook($raw, $sign($raw, 'whsec_wrong'), $now));
+            self::assertSame(200, $payments->webhook($raw, $sign($raw), $now));
+            self::assertSame(1, $fixture->events[$eventId]['committed'] ?? 0);
+            self::assertSame(200, $payments->webhook($raw, $sign($raw), $now));
+        }
+
+        // 2. Foreign withdrawal.* refund (type = 'refund', unknown invoice_id) -> HTTP 200 + dedup commit + 0 API calls.
+        $foreignRaw = json_encode([
+            'event_id' => 'evt_foreign_refund_wdr',
+            'event_type' => 'withdrawal.completed',
+            'version' => 1,
+            'occurred_at' => $now,
+            'data' => [
+                'withdrawal_id' => 'wdr_foreign_99',
+                'invoice_id' => 'inv_foreign_other_store_99',
+                'type' => 'refund',
+                'mode' => 'full',
+                'project_id' => 'prj_fixture',
+                'is_test' => true,
+                'status' => 'completed',
+            ],
+        ], JSON_THROW_ON_ERROR);
+        self::assertSame(401, $payments->webhook($foreignRaw, $sign($foreignRaw, 'whsec_wrong'), $now));
+        self::assertSame(200, $payments->webhook($foreignRaw, $sign($foreignRaw), $now));
+        self::assertSame(1, $fixture->events['evt_foreign_refund_wdr']['committed'] ?? 0);
+        self::assertSame(200, $payments->webhook($foreignRaw, $sign($foreignRaw), $now));
+
+        // Zero outbound API calls, zero native writes, local attempt untouched.
+        self::assertSame([], $fixture->requests);
+        self::assertSame(0, $fixture->nativeWrites);
+        self::assertNull($fixture->attempts[1]['review_reason']);
+        self::assertSame('confirmed', $fixture->orders[42]['order_status']);
+    }
+
     private function scenario(string $invoiceStatus = 'paid'): array
     {
         [$adapter, $fixture] = $this->scenarioWithInternals($invoiceStatus);
@@ -836,6 +951,7 @@ final class RefundFlowFixture implements TransportInterface
     public ?array $refundSummary = null;
 
     public array $queries = [];
+    public array $events = [];
     public array $configRows = [
         ['config_namekey' => 'cancelled_order_status', 'config_value' => 'cancelled,refunded'],
     ];
@@ -845,6 +961,7 @@ final class RefundFlowFixture implements TransportInterface
     private int $nextSeq = 0;
     private ?array $transaction = null;
     private string $credentials;
+    public array $attempts = [];
     private array $attempt;
     private string $paymentMarker;
 
@@ -862,16 +979,29 @@ final class RefundFlowFixture implements TransportInterface
             'status' => $invoiceStatus, 'review_reason' => null, 'amount' => '12.34000', 'currency' => 'EUR',
             'payment_url' => 'https://checkout.paymos.io/invoice/' . self::INVOICE,
         ];
+        $this->attempts = [1 => $this->attempt];
         $this->paymentMarker = 'paymos:paid:' . hash('sha256', self::INVOICE);
         $this->history(42, 'confirmed', ['notified' => 0, 'amount' => '', 'data' => $this->paymentMarker, 'type' => 'payment']);
         $this->currencies[1]['currency_locale'] = serialize(['int_frac_digits' => 2]);
         $this->setRefundsEnabled(true);
     }
 
+    public function addSecondGeneration(string $environment, string $invoiceId): void
+    {
+        $this->attempts[2] = [
+            'order_id' => 42, 'generation' => 2, 'method_id' => 17, 'environment' => $environment, 'project_id' => 'prj_fixture',
+            'external_order_id' => self::INVOICE_ORDER . '_g2', 'invoice_id' => $invoiceId,
+            'status' => 'awaiting_client', 'review_reason' => null, 'amount' => '12.34000', 'currency' => 'EUR',
+            'payment_url' => 'https://checkout.paymos.io/invoice/' . $invoiceId,
+        ];
+    }
+
     public function setAttemptAmountAndCurrency(string $amount, string $currency): void
     {
         $this->attempt['amount'] = $amount;
         $this->attempt['currency'] = $currency;
+        $this->attempts[1]['amount'] = $amount;
+        $this->attempts[1]['currency'] = $currency;
     }
 
     public function setRefundsEnabled(bool $enabled): void
@@ -1013,10 +1143,13 @@ final class RefundFlowFixture implements TransportInterface
                 preg_match('/\ASELECT (?:GET_LOCK|RELEASE_LOCK|IS_USED_LOCK)\(/', $sql) === 1 => 1,
                 str_contains($sql, 'information_schema.TABLES') => 6,
                 str_contains($sql, 'hikashop_paymos_installation') => self::INSTALLATION,
-                str_contains($sql, 'hikashop_paymos_connection') => [
-                    'method_id' => 17, 'mode' => $this->mode, 'credentials_envelope' => $this->credentials,
-                    'device_user_id' => null, 'device_expires_at' => null, 'device_poll_at' => null,
-                ],
+                str_contains($sql, 'hikashop_paymos_connection') => str_contains($sql, 'WHERE credentials_envelope IS NOT NULL')
+                    ? [['method_id' => 17]]
+                    : [
+                        'method_id' => 17, 'mode' => $this->mode, 'credentials_envelope' => $this->credentials,
+                        'device_user_id' => null, 'device_expires_at' => null, 'device_poll_at' => null,
+                    ],
+                str_contains($sql, 'hikashop_paymos_event') => $this->eventQuery($sql),
                 str_contains($sql, 'hikashop_paymos_attempt') => $this->attemptQuery($sql),
                 str_contains($sql, 'hikashop_paymos_effect') => ['marker' => $this->paymentMarker],
                 str_contains($sql, 'hikashop_paymos_refund_projection') => $this->projectionQuery($sql),
@@ -1056,7 +1189,7 @@ final class RefundFlowFixture implements TransportInterface
     private function begin(): bool
     {
         TestCase::assertNull($this->transaction);
-        $this->transaction = [$this->orders, $this->intents, $this->projections, $this->histories, $this->attempt,
+        $this->transaction = [$this->orders, $this->intents, $this->projections, $this->histories, $this->attempt, $this->attempts,
             $this->nativeWrites, $this->stock];
         return true;
     }
@@ -1069,7 +1202,7 @@ final class RefundFlowFixture implements TransportInterface
 
     private function rollback(): bool
     {
-        [$this->orders, $this->intents, $this->projections, $this->histories, $this->attempt,
+        [$this->orders, $this->intents, $this->projections, $this->histories, $this->attempt, $this->attempts,
             $this->nativeWrites, $this->stock] = $this->transaction;
         return $this->commit();
     }
@@ -1077,17 +1210,35 @@ final class RefundFlowFixture implements TransportInterface
     private function attemptQuery(string $sql): mixed
     {
         if (str_starts_with($sql, 'UPDATE')) {
-            $this->attempt['review_reason'] = self::field($sql, 'review_reason');
+            $reason = self::field($sql, 'review_reason');
+            $generation = (int) (self::field($sql, 'generation') ?? 1);
+            if (isset($this->attempts[$generation])) {
+                $this->attempts[$generation]['review_reason'] = $reason;
+            }
+            if ($generation === 1) {
+                $this->attempt['review_reason'] = $reason;
+            }
             return true;
         }
         $where = self::fields(explode(' WHERE ', $sql, 2)[1]);
-        foreach ($where as $key => $value) {
-            if ((string) $this->attempt[$key] !== (string) $value) {
-                return null;
+        $candidates = $this->attempts;
+        if (str_contains($sql, 'ORDER BY generation DESC')) {
+            krsort($candidates);
+        }
+        foreach ($candidates as $row) {
+            $matches = true;
+            foreach ($where as $key => $value) {
+                if ((string) ($row[$key] ?? '') !== (string) $value) {
+                    $matches = false;
+                    break;
+                }
+            }
+            if ($matches) {
+                return $row;
             }
         }
 
-        return $this->attempt;
+        return null;
     }
 
     private function intentQuery(string $sql): mixed
@@ -1154,6 +1305,48 @@ final class RefundFlowFixture implements TransportInterface
 
         return array_values(array_filter($this->histories, static fn (array $history): bool =>
             $history['history_order_id'] === $orderId && $history['history_data'] === $marker));
+    }
+
+    private function eventQuery(string $sql): mixed
+    {
+        if (str_starts_with($sql, 'INSERT')) {
+            if (preg_match("/VALUES \(\d+, '([^']+)', '([^']+)', (\d+), (\d+), 0\)/", $sql, $m)) {
+                $this->events[$m[1]] ??= [
+                    'token' => $m[2],
+                    'lease_until' => (int) $m[3],
+                    'expires_at' => (int) $m[4],
+                    'committed' => 0,
+                ];
+            }
+            return true;
+        }
+        if (!preg_match("/event_id = '([^']+)'/", $sql, $idMatch)) {
+            return true;
+        }
+        $id = $idMatch[1];
+        $row = $this->events[$id] ?? null;
+        if (str_starts_with($sql, 'SELECT token')) {
+            return ($row !== null && $row['committed'] === 0) ? $row['token'] : null;
+        }
+        if (str_starts_with($sql, 'SELECT committed')) {
+            return ($row !== null && $row['committed'] === 1 && $row['expires_at'] > time()) ? 1 : null;
+        }
+        if (str_contains($sql, 'SET committed = 1')) {
+            TestCase::assertNotNull($this->transaction);
+            if ($row !== null && $row['committed'] === 0 && str_contains($sql, "token = '" . $row['token'] . "'")
+                && $row['lease_until'] > time()) {
+                $this->events[$id]['committed'] = 1;
+                $this->affected = 1;
+            }
+            return true;
+        }
+        if (str_starts_with($sql, 'DELETE')) {
+            if ($row !== null && $row['committed'] === 0 && str_contains($sql, "token = '" . $row['token'] . "'")) {
+                unset($this->events[$id]);
+            }
+            return true;
+        }
+        return true;
     }
 
     private function history(int $orderId, string $status, array $history): void

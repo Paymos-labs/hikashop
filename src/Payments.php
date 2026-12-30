@@ -48,6 +48,7 @@ final class Payments
     private const UNBOUND_REFUND_REVIEW = 'paymos_refund_unbound';
     private const FULL_REFUND_REVIEW = 'paymos_full_refund_before_payment';
     private const ENVIRONMENT_MISMATCH_REVIEW = 'paymos_environment_mismatch';
+    private const REVERSE_VERIFY_REVIEW = 'paymos_reverse_verification_failed';
 
     private readonly Closure $projectOrder;
     private readonly ?Closure $onVerifiedWithdrawal;
@@ -332,13 +333,24 @@ final class Payments
             }
 
             $data = $payload['data'];
-            $invoiceId = $data['invoice_id'] ?? null;
-            if (!self::validInvoiceId($invoiceId)) {
-                return 400;
-            }
             $type = $payload['event_type'];
             $withdrawal = str_starts_with($type, 'withdrawal.');
             if (!$withdrawal && !str_starts_with($type, 'invoice.')) {
+                return 400;
+            }
+
+            $invoiceId = $data['invoice_id'] ?? null;
+            if ($withdrawal) {
+                $withdrawalType = $data['type'] ?? null;
+                $isNonRefundPayout = (array_key_exists('type', $data) && $withdrawalType !== 'refund')
+                    || (!array_key_exists('type', $data) && ($invoiceId === null || $invoiceId === ''));
+                if ($isNonRefundPayout) {
+                    $events = $this->commitIgnoredWebhook($matchedMethods, $data, $signature, $rawBody, $now);
+                    return 200;
+                }
+            }
+
+            if (!self::validInvoiceId($invoiceId)) {
                 return 400;
             }
 
@@ -349,7 +361,10 @@ final class Payments
                 $attempt = $this->store->findAttemptByExternalOrderId($externalId);
             }
             if ($attempt === null) {
-                return 404;
+                // Authenticated foreign withdrawal.* refund or foreign invoice.*: commit dedup
+                // and return HTTP 200 with 0 outbound API calls (no 404 retry storm).
+                $events = $this->commitIgnoredWebhook($matchedMethods, $data, $signature, $rawBody, $now);
+                return 200;
             }
 
             $credentials = $matchedMethods[$attempt['method_id']] ?? null;
@@ -375,13 +390,22 @@ final class Payments
             ): int {
                 $bound = $this->store->findAttemptByExternalOrderId($attempt['external_order_id']);
                 if ($bound === null || ($bound['invoice_id'] !== null && $bound['invoice_id'] !== $invoiceId)) {
-                    return 404;
+                    $this->commitStandaloneEvent($events);
+                    return 200;
                 }
                 if ($withdrawal) {
                     if ($this->onVerifiedWithdrawal === null) {
                         return 503;
                     }
-                    ($this->onVerifiedWithdrawal)($event, $environment);
+                    try {
+                        ($this->onVerifiedWithdrawal)($event, $environment);
+                    } catch (ApiException $error) {
+                        if (self::isNonTransientClientError($error)) {
+                            $this->recordPermanentReviewAndCommit($bound, $events);
+                            return 200;
+                        }
+                        throw $error;
+                    }
                     $this->store->transaction($bound['order_id'], static fn () => $events->commit());
                     return 200;
                 }
@@ -390,28 +414,49 @@ final class Payments
                     return 400;
                 }
                 [$client, $checkRefunds] = $this->clientFor($bound);
-                $result = (new InvoiceReverseVerifier($client))->verify($event, [
-                    'invoice_id' => $invoiceId,
-                    'project_id' => $bound['project_id'],
-                    'environment' => $bound['environment'],
-                    'external_order_id' => $bound['external_order_id'],
-                    'amount' => $bound['amount'],
-                    'currency' => $bound['currency'],
-                ]);
+                try {
+                    $result = (new InvoiceReverseVerifier($client))->verify($event, [
+                        'invoice_id' => $invoiceId,
+                        'project_id' => $bound['project_id'],
+                        'environment' => $bound['environment'],
+                        'external_order_id' => $bound['external_order_id'],
+                        'amount' => $bound['amount'],
+                        'currency' => $bound['currency'],
+                    ]);
+                } catch (ApiException $error) {
+                    $this->store->assertOrderLock($bound['order_id']);
+                    if (self::isNonTransientClientError($error)) {
+                        $this->recordPermanentReviewAndCommit($bound, $events);
+                        return 200;
+                    }
+                    throw $error;
+                }
                 $this->store->assertOrderLock($bound['order_id']);
                 $invoice = $result->invoice();
                 if (!$result->isVerified()) {
-                    if ($result->reason() !== 'status_mismatch' || !$this->matchesInvoice($invoice, $bound, $invoiceId)) {
-                        return 503;
+                    if ($result->reason() === 'status_mismatch' && $this->matchesInvoice($invoice, $bound, $invoiceId)) {
+                        // A newer API state won the race with delivery. Record receipt of
+                        // this obsolete notification, but let the matching event/reconcile act.
+                        $this->store->transaction($bound['order_id'], static fn () => $events->commit());
+                        return 200;
                     }
-                    // A newer API state won the race with delivery. Record receipt of
-                    // this obsolete notification, but let the matching event/reconcile act.
-                    $this->store->transaction($bound['order_id'], static fn () => $events->commit());
+                    // Permanent reverse-verification mismatch: flag manual review, commit dedup,
+                    // and return HTTP 200 so Paymos does not retry for 16 hours.
+                    $this->recordPermanentReviewAndCommit($bound, $events);
                     return 200;
                 }
 
-                $this->applyInvoice($bound, $invoice, $type === 'invoice.paid_late' || $this->isLate($invoice),
-                    $checkRefunds ? $client : null, $events);
+                try {
+                    $this->applyInvoice($bound, $invoice, $type === 'invoice.paid_late' || $this->isLate($invoice),
+                        $checkRefunds ? $client : null, $events);
+                } catch (ApiException $error) {
+                    $this->store->assertOrderLock($bound['order_id']);
+                    if (self::isNonTransientClientError($error)) {
+                        $this->recordPermanentReviewAndCommit($bound, $events);
+                        return 200;
+                    }
+                    throw $error;
+                }
                 return 200;
             });
         } catch (DuplicateEventException) {
@@ -654,8 +699,87 @@ final class Payments
     {
         return in_array($attempt['review_reason'], [
             self::LATE_REVIEW, self::PRIOR_PAYMENT_REVIEW, self::PROJECTION_UNVERIFIED, self::UNBOUND_REFUND_REVIEW,
-            self::FULL_REFUND_REVIEW, self::ENVIRONMENT_MISMATCH_REVIEW,
+            self::FULL_REFUND_REVIEW, self::ENVIRONMENT_MISMATCH_REVIEW, self::REVERSE_VERIFY_REVIEW,
         ], true);
+    }
+
+    private static function isNonTransientClientError(ApiException $error): bool
+    {
+        $code = $error->statusCode();
+        return $code >= 400 && $code < 500 && $code !== 408 && $code !== 429;
+    }
+
+    private function recordPermanentReviewAndCommit(array $bound, EventStore $events): void
+    {
+        $this->store->transaction($bound['order_id'], function () use ($bound, $events): void {
+            $preserveHardReview = $bound['review_reason'] !== null
+                && !Store::isRecoverableNativeReview($bound['review_reason']);
+            if (!$preserveHardReview && $bound['status'] !== 'rejected') {
+                $this->store->recordAttemptState(
+                    $bound['order_id'],
+                    $bound['generation'],
+                    $bound['status'],
+                    self::REVERSE_VERIFY_REVIEW
+                );
+            }
+            $events->commit();
+        });
+    }
+
+    /**
+     * Reserve and commit deduplication for an authenticated webhook that is intentionally ignored
+     * (non-refund merchant payout, foreign withdrawal refund, or foreign invoice).
+     *
+     * @param array<int, array<string, array<string, mixed>>> $matchedMethods
+     * @param array<string, mixed> $data
+     */
+    private function commitIgnoredWebhook(
+        array $matchedMethods,
+        array $data,
+        string $signature,
+        string $rawBody,
+        ?int $now
+    ): EventStore {
+        $selectedMethodId = null;
+        $projectId = is_string($data['project_id'] ?? null) ? $data['project_id'] : null;
+        $envHint = is_bool($data['is_test'] ?? null) ? ($data['is_test'] ? 'sandbox' : 'live') : null;
+        foreach ($matchedMethods as $candidateId => $candidateCreds) {
+            if ($envHint !== null && isset($candidateCreds[$envHint])
+                && ($projectId === null || ($candidateCreds[$envHint]['project_id'] ?? null) === $projectId)) {
+                $selectedMethodId = $candidateId;
+                break;
+            }
+        }
+        if ($selectedMethodId === null) {
+            $selectedMethodId = array_key_first($matchedMethods);
+        }
+        $credentials = $matchedMethods[$selectedMethodId];
+        $events = new EventStore($this->store->database(), $selectedMethodId);
+        $secrets = array_map(static fn (array $keys): string => $keys['webhook_secret'], $credentials);
+        (new MultiEnvironmentWebhookVerifier($secrets, $events))->process($signature, $rawBody, $now);
+        $this->commitStandaloneEvent($events);
+        return $events;
+    }
+
+    private function commitStandaloneEvent(EventStore $events): void
+    {
+        $db = $this->store->database();
+        if ($db->setQuery('START TRANSACTION')->execute() === false) {
+            throw new \RuntimeException('paymos_database_write_failed');
+        }
+        try {
+            $events->commit();
+            if ($db->setQuery('COMMIT')->execute() === false) {
+                throw new \RuntimeException('paymos_database_write_failed');
+            }
+        } catch (\Throwable $error) {
+            try {
+                $db->setQuery('ROLLBACK')->execute();
+            } catch (\Throwable) {
+                // Best-effort rollback.
+            }
+            throw $error;
+        }
     }
 
     private function activeModeForMethod(int $methodId): string
@@ -771,8 +895,13 @@ final class Payments
     {
         $orderId = $attempt['order_id'];
         $isCurrent = ($current['generation'] ?? null) === $attempt['generation'];
+        if (($late || in_array($status, self::PAID, true))
+            && !EnvironmentGuard::isSettlementAllowed($attempt['environment'] ?? null, $this->activeModeForMethod($attempt['method_id']))) {
+            return self::ENVIRONMENT_MISMATCH_REVIEW;
+        }
         if ($late || (!$isCurrent && in_array($status, self::PAID, true))) {
-            if (!$isCurrent && $current !== null) {
+            if (!$isCurrent && $current !== null
+                && ($current['environment'] ?? null) === ($attempt['environment'] ?? null)) {
                 $this->store->recordAttemptState(
                     $orderId, $current['generation'], $current['status'], self::PRIOR_PAYMENT_REVIEW
                 );
@@ -784,9 +913,6 @@ final class Payments
         }
         if (!in_array($status, self::PAID, true)) {
             return null;
-        }
-        if (!EnvironmentGuard::isSettlementAllowed($attempt['environment'] ?? null, $this->activeModeForMethod($attempt['method_id']))) {
-            return self::ENVIRONMENT_MISMATCH_REVIEW;
         }
         if ($order === null || !$this->matchesOrder($order, $attempt) || $this->store->nativeMethod($attempt['method_id']) === null) {
             return Store::NATIVE_ORDER_CHANGED_REVIEW;
